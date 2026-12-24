@@ -1,0 +1,48 @@
+# Mẫu GitHub Actions deploy bản Workers của Lẩu IPA.
+#
+# Cách dùng:
+#   1. Trên GitHub, tạo file .github/workflows/deploy.yml bằng giao diện web
+#      và dán toàn bộ nội dung file này vào.
+#   2. Vào repo -> Settings -> Secrets and variables -> Actions, tự thêm:
+#        CLOUDFLARE_API_TOKEN   (token có quyền sửa Workers, và R2 nếu
+#                                deploy kèm binding IPA_BUCKET)
+#        CLOUDFLARE_ACCOUNT_ID  (Account ID trong Cloudflare Dashboard)
+#      Tự nhập trên GitHub, KHÔNG gửi token qua chat.
+#   3. Push lên nhánh main là workflow tự deploy thư mục worker/.
+#      Lưu ý: nếu chưa tạo bucket R2 "lau-ipa", hãy comment khối
+#      [[r2_buckets]] trong worker/wrangler.toml trước, nếu không deploy
+#      sẽ lỗi vì binding trỏ tới bucket chưa tồn tại.
+
+name: Deploy Lẩu IPA Worker
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "worker/**"
+      - ".github/workflows/deploy.yml"
+  workflow_dispatch:
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Lấy mã nguồn
+        uses: actions/checkout@v4
+
+      - name: Cài Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Chạy test Worker (mock R2)
+        working-directory: worker
+        run: node test/run-tests.mjs
+
+      - name: Deploy lên Cloudflare Workers
+        uses: cloudflare/wrangler-action@v3
+        with:
+          apiToken: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          accountId: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          workingDirectory: worker
+          command: deploy

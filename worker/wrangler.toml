@@ -1,0 +1,27 @@
+# Lẩu IPA — Cloudflare Workers
+# Deploy lần đầu khi CHƯA có bucket R2: comment/xóa khối [[r2_buckets]] bên
+# dưới rồi deploy (web chạy chế độ không lưu file). Khi đã bật R2 và tạo
+# bucket "lau-ipa", bỏ comment để bật tải IPA lên kho. Xem README ở gốc repo.
+name = "lau-ipa"
+main = "src/index.js"
+compatibility_date = "2025-01-01"
+workers_dev = true
+
+[vars]
+# Giới hạn dung lượng một file IPA (byte). Mặc định 2 GiB.
+MAX_IPA_BYTES = "2147483648"
+# Kích thước mỗi phần tải lên R2 multipart (byte). R2 yêu cầu mỗi phần
+# (trừ phần cuối) tối thiểu 5 MiB và bằng nhau; 8 MiB là mặc định an toàn.
+UPLOAD_PART_BYTES = "8388608"
+# Số phiên tải lên tối đa mỗi IP trong 1 giờ (giới hạn best-effort theo isolate).
+RATE_LIMIT_UPLOADS_PER_HOUR = "20"
+# PUBLIC_BASE_URL = "https://ipa.ten-mien-cua-ban"  # chỉ đặt khi dùng tên miền riêng HTTPS
+
+[[r2_buckets]]
+binding = "IPA_BUCKET"
+bucket_name = "lau-ipa"
+
+# Secrets (đặt bằng `wrangler secret put`, KHÔNG ghi vào file này):
+#   ADMIN_TOKEN     — token trang quản trị /admin (chưa đặt = quản trị tắt)
+#   SESSION_SECRET  — khóa ký token link có mật khẩu (không đặt thì Worker tự
+#                     sinh và lưu trong bucket tại meta/session-secret.txt)

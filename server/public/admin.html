@@ -1,0 +1,97 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Quản trị — Lẩu IPA</title>
+<link rel="stylesheet" href="/style.css">
+</head>
+<body>
+<main>
+<section class="card">
+  <h1>Quản trị Lẩu IPA</h1>
+  <form id="token-form" class="row">
+    <input type="password" id="admin-token" placeholder="ADMIN_TOKEN" autocomplete="current-password" style="flex:1">
+    <button class="btn primary" type="submit">Đăng nhập</button>
+  </form>
+  <p id="admin-error" class="error"></p>
+  <p id="storage" class="muted"></p>
+  <div style="overflow-x:auto">
+  <table id="apps-table" hidden>
+    <thead><tr><th>App</th><th>Bundle ID</th><th>Dung lượng</th><th>Hết hạn</th><th></th></tr></thead>
+    <tbody></tbody>
+  </table>
+  </div>
+  <p><a href="/">← Về trang chủ</a></p>
+</section>
+</main>
+<script>
+'use strict';
+let token = sessionStorage.getItem('lauipa-admin') || '';
+document.getElementById('admin-token').value = token;
+async function api(path, options) {
+  options = options || {};
+  options.headers = Object.assign({}, options.headers, { Authorization: 'Bearer ' + token });
+  const res = await fetch(path, options);
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(data.error || ('Lỗi HTTP ' + res.status));
+  return data;
+}
+function fmt(n) {
+  if (n < 1024) return n + ' B';
+  const u = ['KB', 'MB', 'GB']; let v = n / 1024, i = 0;
+  while (v >= 1024 && i < u.length - 1) { v /= 1024; i++; }
+  return v.toFixed(1) + ' ' + u[i];
+}
+async function load() {
+  const err = document.getElementById('admin-error');
+  err.textContent = '';
+  try {
+    const storage = await api('/api/admin/storage');
+    document.getElementById('storage').textContent =
+      'Đang lưu ' + storage.appCount + ' app · tổng ' + storage.totalHuman + ' · thư mục dữ liệu: ' + storage.dataDir;
+    const data = await api('/api/admin/apps');
+    const tbody = document.querySelector('#apps-table tbody');
+    tbody.innerHTML = '';
+    for (const app of data.apps) {
+      const tr = document.createElement('tr');
+      const cells = [
+        app.name + ' v' + app.version,
+        app.bundleId,
+        fmt(app.size),
+        app.expiresAt ? new Date(app.expiresAt).toLocaleString('vi-VN') : 'Không hết hạn',
+      ];
+      for (const text of cells) {
+        const td = document.createElement('td');
+        td.textContent = text;
+        tr.appendChild(td);
+      }
+      const td = document.createElement('td');
+      const link = document.createElement('a');
+      link.href = app.installUrl; link.textContent = 'Link cài'; link.className = 'btn';
+      const del = document.createElement('button');
+      del.textContent = 'Xóa'; del.className = 'btn danger';
+      del.onclick = async () => {
+        if (!confirm('Xóa app ' + app.name + ' khỏi server?')) return;
+        await api('/api/admin/apps/' + app.id, { method: 'DELETE' });
+        load();
+      };
+      td.append(link, ' ', del);
+      tr.appendChild(td);
+      tbody.appendChild(tr);
+    }
+    document.getElementById('apps-table').hidden = false;
+  } catch (e) {
+    err.textContent = e.message;
+  }
+}
+document.getElementById('token-form').onsubmit = (e) => {
+  e.preventDefault();
+  token = document.getElementById('admin-token').value.trim();
+  sessionStorage.setItem('lauipa-admin', token);
+  load();
+};
+if (token) load();
+</script>
+</body>
+</html>

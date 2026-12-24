@@ -1,0 +1,28 @@
+# Lẩu IPA — chạy bằng: docker compose up -d --build
+# Trước khi chạy: sao chép .env.example thành .env và điền giá trị thật
+# (PUBLIC_BASE_URL, ADMIN_TOKEN, ZSIGN_ARGS_TEMPLATE sau khi kiểm chứng `zsign -h`).
+services:
+  lau-ipa:
+    build: .
+    container_name: lau-ipa
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      PORT: "3000"
+      HOST: "0.0.0.0"
+      DATA_DIR: "/data"
+      ZSIGN_PATH: "/usr/local/bin/zsign"
+      # Đặt TRUST_PROXY=1 trong .env khi chạy sau Caddy/Nginx để lấy đúng IP khách.
+    ports:
+      # Chỉ mở ra localhost; Caddy/Nginx ở máy host sẽ reverse-proxy + HTTPS.
+      # Nếu không dùng reverse proxy, đổi thành "3000:3000" (nhưng iOS OTA
+      # vẫn bắt buộc HTTPS với tên miền thật — xem README).
+      - "127.0.0.1:3000:3000"
+    volumes:
+      - lau-ipa-data:/data
+    # Giới hạn tài nguyên để một lần ký/tải lớn không ăn hết RAM của VPS nhỏ.
+    mem_limit: 1g
+
+volumes:
+  lau-ipa-data:

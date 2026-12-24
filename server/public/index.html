@@ -1,0 +1,123 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Lẩu IPA — Cài đặt app iOS từ file .ipa</title>
+<link rel="stylesheet" href="/style.css">
+</head>
+<body>
+<header class="topbar">
+  <div class="logo">🍲 Lẩu IPA</div>
+  <nav><a href="#huong-dan">Hướng dẫn</a> · <a href="#udid">Lấy UDID</a> · <a href="/admin">Quản trị</a></nav>
+</header>
+<main>
+  <section class="card">
+    <h1>Cài đặt app iOS từ file .ipa</h1>
+    <p id="https-warning" class="warn" hidden>⚠️ Server chưa chạy HTTPS với tên miền thật
+      (<code id="base-url"></code>) — iPhone sẽ <strong>không</strong> cài OTA được cho tới khi
+      quản trị viên đặt <code>PUBLIC_BASE_URL=https://…</code> và bật HTTPS. Xem README.</p>
+    <div class="modes">
+      <div class="mode"><strong>IPA đã ký</strong><br>
+        <span class="muted">Chứng chỉ Enterprise, hoặc Ad Hoc có đăng ký UDID của máy → tải lên là cài ngay qua Safari.</span></div>
+      <div class="mode"><strong>IPA chưa ký</strong><br>
+        <span class="muted">Safari không cài trực tiếp được. Ký lại ở mục bên dưới bằng chứng chỉ .p12 của bạn, hoặc dùng AltStore / SideStore.</span></div>
+    </div>
+
+    <div id="dropzone" class="dropzone" tabindex="0">
+      <p><strong>Kéo-thả file .ipa vào đây</strong> hoặc bấm để chọn file</p>
+      <p class="muted small" id="max-size"></p>
+      <input type="file" id="file-input" accept=".ipa" hidden>
+    </div>
+
+    <form id="url-form" class="row">
+      <input type="url" id="ipa-url" placeholder="…hoặc dán link IPA trực tiếp (https://…/app.ipa)">
+      <button class="btn" type="submit">Tải từ link</button>
+    </form>
+
+    <div class="row wrap">
+      <label>Thời hạn link
+        <select id="expiry">
+          <option value="24h">24 giờ</option>
+          <option value="7d" selected>7 ngày</option>
+          <option value="never">Không hết hạn</option>
+        </select>
+      </label>
+      <label>Mật khẩu link (không bắt buộc)
+        <input type="password" id="link-password" autocomplete="new-password" placeholder="Để trống nếu không đặt">
+      </label>
+    </div>
+
+    <div id="progress-wrap" hidden>
+      <div class="progress"><div id="progress-bar"></div></div>
+      <p class="muted small" id="progress-text"></p>
+      <button class="btn danger" id="cancel-upload">Hủy tải lên</button>
+    </div>
+    <p id="upload-error" class="error" hidden></p>
+    <div id="result" hidden></div>
+  </section>
+
+  <section class="card" id="sign-section">
+    <h2>Ký lại IPA bằng chứng chỉ của bạn</h2>
+    <p class="muted">Dành cho IPA chưa ký hoặc chữ ký đã hết hạn. Chứng chỉ và mật khẩu chỉ dùng
+      trong lúc ký rồi bị xóa ngay khỏi server, không lưu lại, không ghi vào log.
+      <span id="signing-status"></span></p>
+    <form id="sign-form">
+      <label>Mã app đã tải lên (phần cuối link cài đặt, ví dụ <code>AbCd1234xYz9</code>)
+        <input id="sign-app-id" required placeholder="Mã app">
+      </label>
+      <div class="row wrap">
+        <label>File chứng chỉ .p12 <input type="file" id="sign-p12" accept=".p12" required></label>
+        <label>Mật khẩu .p12 <input type="password" id="sign-password" autocomplete="current-password"></label>
+        <label>File .mobileprovision <input type="file" id="sign-provision" accept=".mobileprovision" required></label>
+      </div>
+      <div class="row wrap">
+        <label>Đổi tên app (không bắt buộc) <input id="sign-name" placeholder="Giữ nguyên nếu để trống"></label>
+        <label>Đổi Bundle ID (không bắt buộc) <input id="sign-bundle" placeholder="com.example.app"></label>
+      </div>
+      <button class="btn primary" type="submit">Ký lại IPA</button>
+    </form>
+    <pre id="sign-log" class="log" hidden></pre>
+    <div id="sign-result"></div>
+  </section>
+
+  <section class="card" id="udid">
+    <h2>Lấy UDID của iPhone</h2>
+    <p class="muted">Cần khi dùng chứng chỉ Ad Hoc: UDID của máy phải được đăng ký trong
+      provisioning profile thì mới cài được. Bấm nút dưới đây <strong>trên iPhone bằng Safari</strong>,
+      cài profile (chỉ gửi UDID về server, không cài gì khác), máy sẽ hiện UDID để sao chép.</p>
+    <button class="btn" id="udid-btn">Tạo link lấy UDID</button>
+    <div id="udid-result"></div>
+  </section>
+
+  <section class="card" id="huong-dan">
+    <h2>Hướng dẫn</h2>
+    <h3>1. Cài app</h3>
+    <ol>
+      <li>Tải file .ipa lên ở trên, nhận link cài đặt + mã QR.</li>
+      <li>Mở link bằng <strong>Safari trên iPhone</strong> (không dùng trình duyệt trong Facebook/Zalo).</li>
+      <li>Bấm <strong>Cài đặt</strong>, xác nhận, rồi về màn hình chính chờ app tải xong.</li>
+    </ol>
+    <h3>2. Tin cậy chứng chỉ (lần đầu)</h3>
+    <p><strong>Cài đặt → Cài đặt chung → VPN &amp; Quản lý thiết bị</strong> → chọn chứng chỉ của app → <strong>Tin cậy</strong>.</p>
+    <h3>3. Bật Chế độ nhà phát triển (iOS 16+)</h3>
+    <p><strong>Cài đặt → Quyền riêng tư &amp; Bảo mật → Chế độ nhà phát triển</strong> → bật → khởi động lại máy → xác nhận bật.</p>
+    <h3>4. IPA chưa ký, không có chứng chỉ?</h3>
+    <p>Dùng <strong>AltStore</strong> hoặc <strong>SideStore</strong> (ký bằng Apple ID miễn phí, app sống 7 ngày rồi ký lại),
+      hoặc <strong>Feather / ESign</strong> nếu bạn đã có chứng chỉ. Web này không thể vượt qua yêu cầu chữ ký của iOS.</p>
+    <h3>5. Lỗi thường gặp</h3>
+    <ul>
+      <li><strong>“Không thể cài đặt ứng dụng”</strong> — chứng chỉ hết hạn/bị thu hồi, UDID chưa đăng ký (Ad Hoc),
+        Bundle ID không khớp provisioning, hoặc server chưa HTTPS.</li>
+      <li><strong>“Nhà phát triển doanh nghiệp chưa được tin cậy”</strong> — làm bước 2 ở trên.</li>
+      <li><strong>App cài xong nhưng văng khi mở</strong> — chứng chỉ đã bị Apple thu hồi hoặc hết hạn;
+        ký lại bằng chứng chỉ còn hạn.</li>
+      <li><strong>Bấm Cài đặt không có gì xảy ra</strong> — đang mở bằng trình duyệt không phải Safari,
+        hoặc link manifest không phải HTTPS.</li>
+    </ul>
+  </section>
+</main>
+<footer class="muted small">Lẩu IPA — server tự host. File IPA bạn tải lên nằm trên server này và tự xóa khi link hết hạn.</footer>
+<script src="/app.js"></script>
+</body>
+</html>

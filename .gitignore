@@ -1,0 +1,9 @@
+node_modules/
+.wrangler/
+.env
+.env.*
+!.env.example
+data/
+server/data/
+*.log
+.DS_Store
