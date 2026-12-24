@@ -15,6 +15,7 @@ const ORDER = [
   'src/lib/png.js',
   'src/lib/qr.js',
   'src/lib/ipa.js',
+  'src/lib/mediafire.js',
   'src/client.js',
   'src/ui.js',
   'src/index.js',

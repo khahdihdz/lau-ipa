@@ -142,9 +142,96 @@ function buildMobileconfig(callbackUrl, uuid, identifier) {
     '</dict>\n</plist>\n';
 }
 
+/* Token link cài rút gọn cho mã QR: tham số manifest (ipa/bid/name/version/
+   icon) nén deflate + base64url + checksum SHA-256 rút gọn. Link
+   itms-services đầy đủ thường vượt sức chứa QR (~213 byte mức M); token này
+   đưa QR về một URL ngắn /s/<token> mà Worker giải mã lại được. Checksum chỉ
+   để phát hiện token bị sửa/hỏng — tham số sau giải mã vẫn phải qua kiểm tra
+   nghiêm ngặt như manifest stateless. */
+function bytesToBase64Url(bytes) {
+  return bytesToBase64(bytes)
+    .replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+}
+function base64UrlToBytes(text) {
+  const b64 = String(text).replace(/-/g, '+').replace(/_/g, '/');
+  const padded = b64 + '='.repeat((4 - (b64.length % 4)) % 4);
+  return base64ToBytes(padded);
+}
+async function inflateZlibBytes(bytes, maxBytes) {
+  const stream = new Blob([bytes]).stream()
+    .pipeThrough(new DecompressionStream('deflate'));
+  const reader = stream.getReader();
+  const chunks = [];
+  let total = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    total += value.length;
+    if (total > maxBytes) {
+      await reader.cancel().catch(() => {});
+      throw new Error('Dữ liệu giải nén vượt giới hạn ' + maxBytes + ' byte');
+    }
+    chunks.push(value);
+  }
+  const out = new Uint8Array(total);
+  let p = 0;
+  for (const c of chunks) { out.set(c, p); p += c.length; }
+  return out;
+}
+async function installTokenChecksum(payloadBytes) {
+  const digest = await crypto.subtle.digest('SHA-256', payloadBytes);
+  return bytesToHex(new Uint8Array(digest)).slice(0, 10);
+}
+async function encodeInstallToken(params) {
+  const json = JSON.stringify({
+    ipa: params.ipa, bid: params.bid, name: params.name,
+    version: params.version, icon: params.icon || '',
+  });
+  const compressed = await deflateZlibBytes(new TextEncoder().encode(json));
+  return 'v1.' + bytesToBase64Url(compressed) + '.' +
+    (await installTokenChecksum(compressed));
+}
+async function decodeInstallToken(token) {
+  const value = typeof token === 'string' ? token : '';
+  if (value.length > 1024) throw new Error('Token link cài quá dài');
+  const parts = value.split('.');
+  if (parts.length !== 3 || parts[0] !== 'v1' ||
+      !/^[A-Za-z0-9_-]+$/.test(parts[1]) || !/^[0-9a-f]{10}$/.test(parts[2])) {
+    throw new Error('Token link cài không hợp lệ');
+  }
+  let compressed;
+  try { compressed = base64UrlToBytes(parts[1]); } catch {
+    throw new Error('Token link cài không hợp lệ');
+  }
+  if ((await installTokenChecksum(compressed)) !== parts[2]) {
+    throw new Error('Token link cài đã bị sửa hoặc hỏng');
+  }
+  let json;
+  try {
+    json = new TextDecoder('utf-8', { fatal: true })
+      .decode(await inflateZlibBytes(compressed, 8192));
+  } catch {
+    throw new Error('Token link cài không giải mã được');
+  }
+  let params;
+  try { params = JSON.parse(json); } catch {
+    throw new Error('Token link cài không hợp lệ');
+  }
+  if (!params || typeof params !== 'object') {
+    throw new Error('Token link cài không hợp lệ');
+  }
+  return {
+    ipa: String(params.ipa || ''), bid: String(params.bid || ''),
+    name: String(params.name || ''), version: String(params.version || ''),
+    icon: String(params.icon || ''),
+  };
+}
+
 export {
   escapeHtml, escapeXml, formatBytes, bytesToBase64, base64ToBytes,
   bytesToHex, hexToBytes, randomId, timingSafeEqualStr,
-  inflateRawBytes, deflateZlibBytes,
+  inflateRawBytes, deflateZlibBytes, inflateZlibBytes,
+  bytesToBase64Url, base64UrlToBytes,
+  encodeInstallToken, decodeInstallToken,
   buildManifestPlist, buildItmsLink, buildMobileconfig,
 };

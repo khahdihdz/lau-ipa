@@ -30,7 +30,7 @@ function appJsSource() {
   }
   function qrHtml(link) {
     try { return '<div class="qr">' + core.qrSvg(link, 6) + '</div>'; }
-    catch (e) { return '<p class="warn">Link quá dài để tạo mã QR (' + esc(e.message) + '). Hãy sao chép link cài và mở bằng Safari trên iPhone.</p>'; }
+    catch (e) { return '<p class="warn">' + esc(e.message) + '. Hãy sao chép link cài và mở bằng Safari trên iPhone.</p>'; }
   }
   function wireDrop(zoneId, inputId, onFile) {
     var zone = $(zoneId), input = $(inputId);
@@ -93,7 +93,7 @@ function appJsSource() {
         '<div style="flex:1;min-width:240px">' + table + '</div></div>' + warns +
         '<p class="muted small">Đã tự điền tên/Bundle ID/phiên bản xuống mục 2. ' +
         'Nếu IPA này đã host HTTPS, dán link vào mục 2 để tạo link cài; ' +
-        'nếu web có kho R2, tải file lên ở mục 3.</p>';
+        'muốn lưu file thì tải lên MediaFire của bạn rồi dán link ở mục 3.</p>';
       $('f-name').value = info.name;
       $('f-bid').value = info.bundleId;
       $('f-version').value = info.version;
@@ -125,43 +125,116 @@ function appJsSource() {
     var manifest = core.buildManifestPlist({
       ipaUrl: ipa, iconUrl: icon || null, bundleId: bid, version: version, name: name,
     });
-    $('f-result').innerHTML =
-      '<p class="muted">Mở link này bằng <strong>Safari trên iPhone</strong> rồi bấm Cài đặt, ' +
-      'hoặc quét mã QR bằng iPhone:</p>' +
-      '<div class="row" style="justify-content:center"><a class="btn primary big" href="' +
-      esc(itms) + '">Cài đặt ' + esc(name) + '</a></div>' +
-      qrHtml(itms) +
-      '<label>Link cài đặt (itms-services)<input readonly id="f-itms" value="' + esc(itms) + '"></label>' +
-      '<label>Link manifest.plist<input readonly id="f-manifest" value="' + esc(manifestUrl) + '"></label>' +
-      '<div class="row">' +
-      '<button class="btn" id="f-copy-itms">Sao chép link cài</button>' +
-      '<button class="btn" id="f-copy-manifest">Sao chép link manifest</button>' +
-      '<button class="btn" id="f-dl-manifest">Tải manifest.plist</button>' +
-      '<button class="btn" id="f-dl-page">Tải trang cài đặt tự host</button></div>' +
-      '<p class="muted small">Trang cài đặt tự host là một file HTML chứa nút cài + QR, ' +
-      'bạn đặt nó cùng manifest và IPA trên bất kỳ hosting HTTPS nào cũng được.</p>';
-    $('f-copy-itms').addEventListener('click', function () { copyText(itms, this); });
-    $('f-copy-manifest').addEventListener('click', function () { copyText(manifestUrl, this); });
-    $('f-dl-manifest').addEventListener('click', function () {
-      downloadBlob('manifest.plist', manifest, 'text/x-plist');
-    });
-    $('f-dl-page').addEventListener('click', function () {
-      var page = '<!DOCTYPE html><html lang="vi"><head><meta charset="utf-8">' +
-        '<meta name="viewport" content="width=device-width, initial-scale=1">' +
-        '<title>Cài đặt ' + esc(name) + '</title>' +
-        '<style>body{font-family:system-ui,sans-serif;text-align:center;padding:24px}' +
-        '.btn{display:inline-block;background:#e8590c;color:#fff;font-weight:700;' +
-        'font-size:1.25rem;padding:14px 44px;border-radius:10px;text-decoration:none}</style>' +
-        '</head><body><h1>' + esc(name) + '</h1>' +
-        '<p>Phiên bản ' + esc(version) + ' · ' + esc(bid) + '</p>' +
-        '<p><a class="btn" href="' + esc(itms) + '">Cài đặt</a></p>' + qrHtml(itms) +
-        '<p>Sau khi cài, nếu iPhone báo chưa tin cậy: Cài đặt → Cài đặt chung → ' +
-        'VPN &amp; Quản lý thiết bị → chọn chứng chỉ → Tin cậy.</p></body></html>';
-      downloadBlob('cai-dat-' + bid + '.html', page, 'text/html');
+    $('f-result').innerHTML = '<p class="muted">Đang tạo link cài rút gọn cho mã QR…</p>';
+    // Link itms-services đầy đủ thường vượt sức chứa QR (~213 byte) nên QR mã
+    // hóa link rút gọn /s/<token> do máy chủ tạo; trang đó dẫn tới nút cài.
+    fetch('/api/short-link', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ ipa: ipa, bid: bid, name: name, version: version, icon: icon }),
+    }).then(function (res) {
+      return res.json().then(function (body) {
+        if (!res.ok) throw new Error(body.error || ('Lỗi ' + res.status));
+        return body;
+      });
+    }).catch(function () { return null; }).then(function (short) {
+      var shortUrl = short && short.shortUrl;
+      var qrTarget = shortUrl || itms;
+      $('f-result').innerHTML =
+        '<p class="muted">Mở link này bằng <strong>Safari trên iPhone</strong> rồi bấm Cài đặt, ' +
+        'hoặc quét mã QR bằng iPhone:</p>' +
+        '<div class="row" style="justify-content:center"><a class="btn primary big" href="' +
+        esc(itms) + '">Cài đặt ' + esc(name) + '</a></div>' +
+        qrHtml(qrTarget) +
+        (shortUrl
+          ? '<label>Link cài rút gọn (mã QR trỏ tới đây)<input readonly id="f-short" value="' + esc(shortUrl) + '"></label>'
+          : '') +
+        '<label>Link cài đặt (itms-services)<input readonly id="f-itms" value="' + esc(itms) + '"></label>' +
+        '<label>Link manifest.plist<input readonly id="f-manifest" value="' + esc(manifestUrl) + '"></label>' +
+        '<div class="row">' +
+        (shortUrl ? '<button class="btn" id="f-copy-short">Sao chép link rút gọn</button>' : '') +
+        '<button class="btn" id="f-copy-itms">Sao chép link cài</button>' +
+        '<button class="btn" id="f-copy-manifest">Sao chép link manifest</button>' +
+        '<button class="btn" id="f-dl-manifest">Tải manifest.plist</button>' +
+        '<button class="btn" id="f-dl-page">Tải trang cài đặt tự host</button></div>' +
+        '<p class="muted small">Trang cài đặt tự host là một file HTML chứa nút cài + QR, ' +
+        'bạn đặt nó cùng manifest và IPA trên bất kỳ hosting HTTPS nào cũng được.</p>';
+      if (shortUrl) $('f-copy-short').addEventListener('click', function () { copyText(shortUrl, this); });
+      $('f-copy-itms').addEventListener('click', function () { copyText(itms, this); });
+      $('f-copy-manifest').addEventListener('click', function () { copyText(manifestUrl, this); });
+      $('f-dl-manifest').addEventListener('click', function () {
+        downloadBlob('manifest.plist', manifest, 'text/x-plist');
+      });
+      $('f-dl-page').addEventListener('click', function () {
+        var page = '<!DOCTYPE html><html lang="vi"><head><meta charset="utf-8">' +
+          '<meta name="viewport" content="width=device-width, initial-scale=1">' +
+          '<title>Cài đặt ' + esc(name) + '</title>' +
+          '<style>body{font-family:system-ui,sans-serif;text-align:center;padding:24px}' +
+          '.btn{display:inline-block;background:#e8590c;color:#fff;font-weight:700;' +
+          'font-size:1.25rem;padding:14px 44px;border-radius:10px;text-decoration:none}</style>' +
+          '</head><body><h1>' + esc(name) + '</h1>' +
+          '<p>Phiên bản ' + esc(version) + ' · ' + esc(bid) + '</p>' +
+          '<p><a class="btn" href="' + esc(itms) + '">Cài đặt</a></p>' + qrHtml(qrTarget) +
+          '<p>Sau khi cài, nếu iPhone báo chưa tin cậy: Cài đặt → Cài đặt chung → ' +
+          'VPN &amp; Quản lý thiết bị → chọn chứng chỉ → Tin cậy.</p></body></html>';
+        downloadBlob('cai-dat-' + bid + '.html', page, 'text/html');
+      });
     });
   });
 
-  // ---------- 3. Tải IPA lên kho R2 ----------
+  // ---------- 3. Lưu IPA trên MediaFire ----------
+  var mfBtn = $('mf-create');
+  if (mfBtn) mfBtn.addEventListener('click', function () {
+    var link = $('mf-url').value.trim();
+    $('mf-error').textContent = '';
+    $('mf-result').innerHTML = '';
+    try {
+      if (core.parseMediaFireUrl) core.parseMediaFireUrl(link);
+    } catch (e) {
+      $('mf-error').textContent = e.message;
+      return;
+    }
+    mfBtn.disabled = true;
+    $('mf-result').innerHTML = '<p class="muted">Đang kiểm tra file trên MediaFire và phân tích IPA…</p>';
+    fetch('/api/mediafire/resolve', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ url: link }),
+    }).then(function (res) {
+      return res.json().then(function (body) {
+        if (!res.ok) throw new Error(body.error || ('Lỗi ' + res.status));
+        return body;
+      });
+    }).then(function (body) {
+      var app = body.app;
+      var head = app
+        ? '<div class="result">' +
+          (app.hasIcon ? '<img class="app-icon" alt="Icon" src="/mf/' + body.quickkey + '/icon.png">' : '') +
+          '<div><strong>' + esc(app.name) + '</strong> ' + esc(app.version) + '<br>' +
+          '<span class="muted small">' + esc(app.bundleId) + ' · ' +
+          esc(core.formatBytes(app.size)) + '</span></div></div>' +
+          (app.warnings && app.warnings.length
+            ? '<div class="warn"><strong>Lưu ý:</strong><ul>' +
+              app.warnings.map(function (w) { return '<li>' + esc(w) + '</li>'; }).join('') +
+              '</ul></div>' : '')
+        : '<div class="warn"><strong>Chưa phân tích tự động được file IPA này.</strong> ' +
+          esc(body.analysisError || '') +
+          ' Mở trang cài đặt để điền tên app/Bundle ID/phiên bản thủ công.</div>';
+      $('mf-result').innerHTML = head +
+        '<p class="muted">Trang cài đặt ngắn đã sẵn sàng — quét mã QR bằng iPhone ' +
+        'hoặc mở link bằng Safari trên iPhone:</p>' +
+        qrHtml(body.installUrl) +
+        '<label>Link trang cài đặt<input readonly id="mf-link" value="' + esc(body.installUrl) + '"></label>' +
+        '<div class="row"><a class="btn primary" href="' + esc(body.installUrl) + '">Mở trang cài đặt</a>' +
+        '<button class="btn" id="mf-copy">Sao chép link</button></div>';
+      $('mf-copy').addEventListener('click', function () { copyText(body.installUrl, this); });
+    }).catch(function (err) {
+      $('mf-result').innerHTML = '';
+      $('mf-error').textContent = err.message || String(err);
+    }).finally(function () { mfBtn.disabled = false; });
+  });
+
+  // ---------- 3b. Tùy chọn phụ: tải IPA lên kho R2 ----------
   if (cfg.r2Enabled) {
     var upFile = null, upCancelled = false, upSession = null;
     wireDrop('up-drop', 'up-file', function (file) {

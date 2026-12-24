@@ -145,6 +145,91 @@ function buildMobileconfig(callbackUrl, uuid, identifier) {
     '</dict>\n</plist>\n';
 }
 
+/* Token link cài rút gọn cho mã QR: tham số manifest (ipa/bid/name/version/
+   icon) nén deflate + base64url + checksum SHA-256 rút gọn. Link
+   itms-services đầy đủ thường vượt sức chứa QR (~213 byte mức M); token này
+   đưa QR về một URL ngắn /s/<token> mà Worker giải mã lại được. Checksum chỉ
+   để phát hiện token bị sửa/hỏng — tham số sau giải mã vẫn phải qua kiểm tra
+   nghiêm ngặt như manifest stateless. */
+function bytesToBase64Url(bytes) {
+  return bytesToBase64(bytes)
+    .replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+}
+function base64UrlToBytes(text) {
+  const b64 = String(text).replace(/-/g, '+').replace(/_/g, '/');
+  const padded = b64 + '='.repeat((4 - (b64.length % 4)) % 4);
+  return base64ToBytes(padded);
+}
+async function inflateZlibBytes(bytes, maxBytes) {
+  const stream = new Blob([bytes]).stream()
+    .pipeThrough(new DecompressionStream('deflate'));
+  const reader = stream.getReader();
+  const chunks = [];
+  let total = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    total += value.length;
+    if (total > maxBytes) {
+      await reader.cancel().catch(() => {});
+      throw new Error('Dữ liệu giải nén vượt giới hạn ' + maxBytes + ' byte');
+    }
+    chunks.push(value);
+  }
+  const out = new Uint8Array(total);
+  let p = 0;
+  for (const c of chunks) { out.set(c, p); p += c.length; }
+  return out;
+}
+async function installTokenChecksum(payloadBytes) {
+  const digest = await crypto.subtle.digest('SHA-256', payloadBytes);
+  return bytesToHex(new Uint8Array(digest)).slice(0, 10);
+}
+async function encodeInstallToken(params) {
+  const json = JSON.stringify({
+    ipa: params.ipa, bid: params.bid, name: params.name,
+    version: params.version, icon: params.icon || '',
+  });
+  const compressed = await deflateZlibBytes(new TextEncoder().encode(json));
+  return 'v1.' + bytesToBase64Url(compressed) + '.' +
+    (await installTokenChecksum(compressed));
+}
+async function decodeInstallToken(token) {
+  const value = typeof token === 'string' ? token : '';
+  if (value.length > 1024) throw new Error('Token link cài quá dài');
+  const parts = value.split('.');
+  if (parts.length !== 3 || parts[0] !== 'v1' ||
+      !/^[A-Za-z0-9_-]+$/.test(parts[1]) || !/^[0-9a-f]{10}$/.test(parts[2])) {
+    throw new Error('Token link cài không hợp lệ');
+  }
+  let compressed;
+  try { compressed = base64UrlToBytes(parts[1]); } catch {
+    throw new Error('Token link cài không hợp lệ');
+  }
+  if ((await installTokenChecksum(compressed)) !== parts[2]) {
+    throw new Error('Token link cài đã bị sửa hoặc hỏng');
+  }
+  let json;
+  try {
+    json = new TextDecoder('utf-8', { fatal: true })
+      .decode(await inflateZlibBytes(compressed, 8192));
+  } catch {
+    throw new Error('Token link cài không giải mã được');
+  }
+  let params;
+  try { params = JSON.parse(json); } catch {
+    throw new Error('Token link cài không hợp lệ');
+  }
+  if (!params || typeof params !== 'object') {
+    throw new Error('Token link cài không hợp lệ');
+  }
+  return {
+    ipa: String(params.ipa || ''), bid: String(params.bid || ''),
+    name: String(params.name || ''), version: String(params.version || ''),
+    icon: String(params.icon || ''),
+  };
+}
+
 /* ===== src/lib/plist.js ===== */
 /* Đọc plist của Apple: XML plist + binary plist (bplist00), trên Uint8Array.
    Port từ server/lib/plist.js (bản Node dùng Buffer) sang Web API chuẩn để
@@ -1157,6 +1242,316 @@ async function analyzeIpa(reader, totalSize) {
   };
 }
 
+/* ===== src/lib/mediafire.js ===== */
+/* Lưu IPA trên MediaFire (không cần R2, không cần tài khoản/chứng chỉ
+   MediaFire trong code): người dùng tự tải .ipa lên tài khoản MediaFire của
+   họ, đặt công khai rồi dán link file vào web. Worker phân tích link, lấy
+   link tải trực tiếp từ trang file công khai của MediaFire tại thời điểm
+   yêu cầu (link trực tiếp có thể hết hạn nên không lưu lâu), phân tích IPA
+   bằng range read và proxy file cho iOS qua manifest.
+   Tải file LÊN MediaFire qua web này KHÔNG được triển khai: việc đó cần
+   thông tin đăng nhập/API của tài khoản MediaFire đặt làm secret của
+   Worker, hiện không có và không được xin qua chat. */
+
+const MEDIAFIRE_QUICKKEY_RE = /^[A-Za-z0-9]{8,32}$/;
+const MEDIAFIRE_PAGE_MAX_BYTES = 2 * 1024 * 1024;
+const MEDIAFIRE_ANALYSIS_MAX_READ = 64 * 1024 * 1024;
+const MEDIAFIRE_DIRECT_TTL_MS = 5 * 60 * 1000;
+const MEDIAFIRE_ANALYSIS_TTL_MS = 10 * 60 * 1000;
+const MEDIAFIRE_UA =
+  'Mozilla/5.0 (iPhone; CPU iPhone OS 17_4 like Mac OS X) ' +
+  'AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.4 Mobile/15E148 Safari/604.1';
+
+function mediaFireError(status, message) {
+  return Object.assign(new Error(message), { status });
+}
+
+/** Phân tích link file MediaFire. Trả {quickkey, fileUrl} hoặc ném lỗi
+    tiếng Việt cụ thể (status 400). Chỉ nhận trang file công khai dạng
+    mediafire.com/file/<quickkey>/... và /download/<quickkey>/... */
+function parseMediaFireUrl(input) {
+  const value = typeof input === 'string' ? input.trim() : '';
+  if (!value || value.length > 2048 || /[\s<>"']/.test(value)) {
+    throw mediaFireError(400, 'Link MediaFire không hợp lệ');
+  }
+  let url;
+  try { url = new URL(value); } catch {
+    throw mediaFireError(400, 'Link MediaFire không phải địa chỉ hợp lệ');
+  }
+  if (url.protocol !== 'https:') {
+    throw mediaFireError(400, 'Link MediaFire phải là địa chỉ HTTPS');
+  }
+  const host = url.hostname.toLowerCase();
+  if (host !== 'mediafire.com' && host !== 'www.mediafire.com') {
+    throw mediaFireError(400,
+      'Đây không phải link MediaFire (chỉ nhận mediafire.com)');
+  }
+  if (url.username || url.password) {
+    throw mediaFireError(400, 'Link MediaFire không được chứa tài khoản/mật khẩu');
+  }
+  if (url.port && url.port !== '443') {
+    throw mediaFireError(400, 'Link MediaFire có cổng lạ, không nhận');
+  }
+  const segments = url.pathname.split('/').filter(Boolean)
+    .map((s) => { try { return decodeURIComponent(s); } catch { return s; } });
+  if (segments[0] === 'folder' || url.hash.startsWith('#')) {
+    throw mediaFireError(400,
+      'Đây là link thư mục MediaFire — hãy mở thư mục, chọn đúng file .ipa ' +
+      'rồi sao chép link của file đó');
+  }
+  if (segments[0] !== 'file' && segments[0] !== 'download') {
+    throw mediaFireError(400,
+      'Link MediaFire phải là link file dạng ' +
+      'https://www.mediafire.com/file/<mã-file>/ten-file.ipa/file');
+  }
+  const quickkey = segments[1] || '';
+  if (!MEDIAFIRE_QUICKKEY_RE.test(quickkey)) {
+    throw mediaFireError(400, 'Mã file (quickkey) trong link MediaFire không hợp lệ');
+  }
+  for (const seg of segments.slice(2)) {
+    if (seg === '..' || seg.includes('/') || seg.includes('\\') ||
+        /[\u0000-\u001f\u007f]/.test(seg)) {
+      throw mediaFireError(400, 'Link MediaFire chứa đoạn đường dẫn không hợp lệ');
+    }
+  }
+  return {
+    quickkey,
+    fileUrl: 'https://www.mediafire.com/file/' + quickkey + '/file',
+  };
+}
+
+function isMediaFireDirectHost(hostname) {
+  return /^download\d*\.mediafire\.com$/i.test(hostname || '');
+}
+
+/** Kiểm tra một địa chỉ có phải link tải trực tiếp của MediaFire không. */
+function validateMediaFireDirectUrl(value) {
+  let url;
+  try { url = new URL(value); } catch { return null; }
+  if (url.protocol !== 'https:' || !isMediaFireDirectHost(url.hostname) ||
+      url.username || url.password) return null;
+  return url.toString();
+}
+
+function decodeHtmlEntitiesBasic(s) {
+  return String(s)
+    .replace(/&amp;/g, '&').replace(/&quot;/g, '"')
+    .replace(/&#39;|&apos;/g, "'").replace(/&lt;/g, '<').replace(/&gt;/g, '>');
+}
+
+/** Trích link tải trực tiếp download*.mediafire.com từ HTML trang file.
+    Trả null nếu không thấy (trang xóa/riêng tư/captcha đổi cấu trúc...). */
+function extractMediaFireDirectLink(html) {
+  const text = String(html || '').replace(/\\\//g, '/');
+  const re = /https:\/\/download\d*\.mediafire\.com\/[^\s"'<>\\]+/gi;
+  let match;
+  while ((match = re.exec(text)) !== null) {
+    const candidate = validateMediaFireDirectUrl(
+      decodeHtmlEntitiesBasic(match[0]).replace(/[),.;]+$/, ''));
+    if (candidate) return candidate;
+  }
+  return null;
+}
+
+/** Phân loại trang file không có link tải để báo lỗi đúng nguyên nhân. */
+function classifyMediaFirePage(html, httpStatus) {
+  const text = String(html || '').toLowerCase();
+  if (httpStatus === 404 || text.includes('invalid or deleted file') ||
+      text.includes('file has been removed') ||
+      text.includes('this file has been deleted') ||
+      text.includes('the file you requested has been deleted')) {
+    return mediaFireError(404,
+      'File MediaFire không tồn tại hoặc đã bị xóa. Hãy kiểm tra lại link ' +
+      'và chắc chắn file vẫn còn trong tài khoản MediaFire của bạn.');
+  }
+  if (text.includes('set to private') || text.includes('this file is private') ||
+      text.includes('you do not have permission') ||
+      text.includes('permission to access this file')) {
+    return mediaFireError(403,
+      'File MediaFire đang để riêng tư (private). Hãy đặt file ở chế độ ' +
+      'công khai (public/anyone with the link) rồi dán lại link.');
+  }
+  if (text.includes('password protected') || text.includes('enter password') ||
+      text.includes('file is password')) {
+    return mediaFireError(403,
+      'File MediaFire được bảo vệ bằng mật khẩu nên web không tải được. ' +
+      'Hãy bỏ mật khẩu của file rồi dán lại link.');
+  }
+  if (text.includes('captcha') || text.includes('verify you are human') ||
+      text.includes('are you a robot') || text.includes('cf-challenge') ||
+      text.includes('just a moment')) {
+    return mediaFireError(502,
+      'MediaFire đang yêu cầu xác minh (captcha) nên web chưa lấy được link ' +
+      'tải. Hãy thử lại sau ít phút.');
+  }
+  return mediaFireError(502,
+    'Không lấy được link tải trực tiếp từ trang MediaFire (trang có thể đã ' +
+    'đổi cấu trúc). Hãy chắc chắn link là file công khai rồi thử lại.');
+}
+
+async function readBodyCapped(response, maxBytes) {
+  if (!response.body) return new Uint8Array(0);
+  const reader = response.body.getReader();
+  const chunks = [];
+  let total = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    total += value.length;
+    if (total > maxBytes) {
+      await reader.cancel().catch(() => {});
+      throw mediaFireError(502, 'Trang MediaFire trả về dữ liệu quá lớn');
+    }
+    chunks.push(value);
+  }
+  const out = new Uint8Array(total);
+  let pos = 0;
+  for (const c of chunks) { out.set(c, pos); pos += c.length; }
+  return out;
+}
+
+/* Cache ngắn hạn trong isolate: link trực tiếp của MediaFire có thể hết hạn
+   nên chỉ giữ tối đa 5 phút; phân tích giữ 10 phút để trang cài/icon dùng lại. */
+const mediaFireDirectCache = new Map();
+const mediaFireAnalysisCache = new Map();
+function cacheGet(map, key, ttlMs) {
+  const entry = map.get(key);
+  if (!entry) return null;
+  if (Date.now() - entry.at > ttlMs) { map.delete(key); return null; }
+  return entry.value;
+}
+function cacheSet(map, key, value) {
+  if (map.size > 200) map.clear();
+  map.set(key, { at: Date.now(), value });
+}
+
+/** Lấy link tải trực tiếp hiện hành cho quickkey (fetch trang file công khai).
+    fetchFn tiêm được để test bằng mock, mặc định dùng fetch toàn cục. */
+async function resolveMediaFireDirect(quickkey, fetchFn) {
+  if (!MEDIAFIRE_QUICKKEY_RE.test(quickkey || '')) {
+    throw mediaFireError(400, 'Mã file (quickkey) MediaFire không hợp lệ');
+  }
+  const cached = cacheGet(mediaFireDirectCache, quickkey, MEDIAFIRE_DIRECT_TTL_MS);
+  if (cached) return cached;
+  const doFetch = fetchFn || ((...args) => fetch(...args));
+  let response;
+  try {
+    response = await doFetch(
+      'https://www.mediafire.com/file/' + quickkey + '/file', {
+        redirect: 'follow',
+        headers: { 'User-Agent': MEDIAFIRE_UA, Accept: 'text/html' },
+      });
+  } catch {
+    throw mediaFireError(502,
+      'Không kết nối được tới MediaFire để lấy link tải. Hãy thử lại sau.');
+  }
+  // Một số link /download/ chuyển hướng thẳng tới máy chủ tải.
+  const finalDirect = response.url
+    ? validateMediaFireDirectUrl(response.url) : null;
+  let directUrl = finalDirect;
+  if (!directUrl) {
+    const html = new TextDecoder('utf-8', { fatal: false })
+      .decode(await readBodyCapped(response, MEDIAFIRE_PAGE_MAX_BYTES));
+    directUrl = extractMediaFireDirectLink(html);
+    if (!directUrl) throw classifyMediaFirePage(html, response.status);
+  } else if (response.body) {
+    await response.body.cancel().catch(() => {});
+  }
+  let fileName = null;
+  try {
+    const last = new URL(directUrl).pathname.split('/').filter(Boolean).pop();
+    if (last) fileName = decodeURIComponent(last);
+  } catch { fileName = null; }
+  const resolved = { directUrl, fileName };
+  cacheSet(mediaFireDirectCache, quickkey, resolved);
+  return resolved;
+}
+
+/** Fetch link trực tiếp với chuyển hướng thủ công, chỉ cho phép ở lại
+    máy chủ download*.mediafire.com (chống biến Worker thành open proxy). */
+async function fetchMediaFireDirect(directUrl, init, fetchFn) {
+  const doFetch = fetchFn || ((...args) => fetch(...args));
+  let current = validateMediaFireDirectUrl(directUrl);
+  if (!current) {
+    throw mediaFireError(502, 'Link tải trực tiếp của MediaFire không hợp lệ');
+  }
+  for (let hop = 0; hop <= 5; hop++) {
+    const response = await doFetch(current, { ...init, redirect: 'manual' });
+    if (response.status >= 300 && response.status < 400) {
+      const location = response.headers.get('location');
+      if (response.body) await response.body.cancel().catch(() => {});
+      if (!location) return response;
+      const next = validateMediaFireDirectUrl(new URL(location, current).toString());
+      if (!next) {
+        throw mediaFireError(502,
+          'MediaFire chuyển hướng tới máy chủ lạ, web từ chối tải tiếp');
+      }
+      current = next;
+      continue;
+    }
+    return response;
+  }
+  throw mediaFireError(502, 'MediaFire chuyển hướng quá nhiều lần');
+}
+
+/** Phân tích IPA trên MediaFire bằng range read qua link trực tiếp.
+    Ném lỗi có status khi không phân tích được (trang cài sẽ dùng phương án
+    dự phòng nhập tay Bundle ID/tên/phiên bản). */
+async function analyzeMediaFireIpa(quickkey, fetchFn) {
+  const cached = cacheGet(
+    mediaFireAnalysisCache, quickkey, MEDIAFIRE_ANALYSIS_TTL_MS);
+  if (cached) return cached;
+  const { directUrl, fileName } = await resolveMediaFireDirect(quickkey, fetchFn);
+  // Dò tổng dung lượng + khả năng Range bằng một yêu cầu 1 byte.
+  const probe = await fetchMediaFireDirect(directUrl, {
+    headers: { 'User-Agent': MEDIAFIRE_UA, Range: 'bytes=0-0' },
+  }, fetchFn);
+  let totalSize = null;
+  if (probe.status === 206) {
+    const range = probe.headers.get('content-range') || '';
+    const m = /\/(\d+)\s*$/.exec(range);
+    if (m) totalSize = parseInt(m[1], 10);
+  }
+  if (probe.body) await probe.body.cancel().catch(() => {});
+  if (!totalSize || !Number.isFinite(totalSize) || totalSize < 22) {
+    throw mediaFireError(502,
+      'Máy chủ tải của MediaFire không hỗ trợ đọc theo khoảng (Range) ' +
+      'nên web không phân tích tự động được file này');
+  }
+  let bytesRead = 0;
+  const reader = async (offset, length) => {
+    if (!Number.isInteger(offset) || !Number.isInteger(length) ||
+        offset < 0 || length < 0 || offset + length > totalSize) {
+      throw new Error('Khoảng đọc IPA nằm ngoài file');
+    }
+    bytesRead += length;
+    if (bytesRead > MEDIAFIRE_ANALYSIS_MAX_READ) {
+      throw new Error('Phân tích IPA vượt giới hạn đọc ' +
+        MEDIAFIRE_ANALYSIS_MAX_READ + ' byte');
+    }
+    const res = await fetchMediaFireDirect(directUrl, {
+      headers: {
+        'User-Agent': MEDIAFIRE_UA,
+        Range: 'bytes=' + offset + '-' + (offset + length - 1),
+      },
+    }, fetchFn);
+    if (res.status !== 206) {
+      if (res.body) await res.body.cancel().catch(() => {});
+      throw new Error('Máy chủ tải của MediaFire từ chối đọc theo khoảng ' +
+        '(HTTP ' + res.status + ')');
+    }
+    const bytes = new Uint8Array(await res.arrayBuffer());
+    if (bytes.length !== length) {
+      throw new Error('Đọc thiếu dữ liệu IPA từ MediaFire');
+    }
+    return bytes;
+  };
+  const analysis = await analyzeIpa(reader, totalSize);
+  const result = { ...analysis, size: totalSize, fileName };
+  cacheSet(mediaFireAnalysisCache, quickkey, result);
+  return result;
+}
+
 /* ===== src/client.js ===== */
 /* Mã JS phía trình duyệt cho trang chủ, phục vụ tại /app.js.
    Dùng lõi window.LauIpaCore từ /core.js (cùng code phân tích với server).
@@ -1190,7 +1585,7 @@ function appJsSource() {
   }
   function qrHtml(link) {
     try { return '<div class="qr">' + core.qrSvg(link, 6) + '</div>'; }
-    catch (e) { return '<p class="warn">Link quá dài để tạo mã QR (' + esc(e.message) + '). Hãy sao chép link cài và mở bằng Safari trên iPhone.</p>'; }
+    catch (e) { return '<p class="warn">' + esc(e.message) + '. Hãy sao chép link cài và mở bằng Safari trên iPhone.</p>'; }
   }
   function wireDrop(zoneId, inputId, onFile) {
     var zone = $(zoneId), input = $(inputId);
@@ -1253,7 +1648,7 @@ function appJsSource() {
         '<div style="flex:1;min-width:240px">' + table + '</div></div>' + warns +
         '<p class="muted small">Đã tự điền tên/Bundle ID/phiên bản xuống mục 2. ' +
         'Nếu IPA này đã host HTTPS, dán link vào mục 2 để tạo link cài; ' +
-        'nếu web có kho R2, tải file lên ở mục 3.</p>';
+        'muốn lưu file thì tải lên MediaFire của bạn rồi dán link ở mục 3.</p>';
       $('f-name').value = info.name;
       $('f-bid').value = info.bundleId;
       $('f-version').value = info.version;
@@ -1285,43 +1680,116 @@ function appJsSource() {
     var manifest = core.buildManifestPlist({
       ipaUrl: ipa, iconUrl: icon || null, bundleId: bid, version: version, name: name,
     });
-    $('f-result').innerHTML =
-      '<p class="muted">Mở link này bằng <strong>Safari trên iPhone</strong> rồi bấm Cài đặt, ' +
-      'hoặc quét mã QR bằng iPhone:</p>' +
-      '<div class="row" style="justify-content:center"><a class="btn primary big" href="' +
-      esc(itms) + '">Cài đặt ' + esc(name) + '</a></div>' +
-      qrHtml(itms) +
-      '<label>Link cài đặt (itms-services)<input readonly id="f-itms" value="' + esc(itms) + '"></label>' +
-      '<label>Link manifest.plist<input readonly id="f-manifest" value="' + esc(manifestUrl) + '"></label>' +
-      '<div class="row">' +
-      '<button class="btn" id="f-copy-itms">Sao chép link cài</button>' +
-      '<button class="btn" id="f-copy-manifest">Sao chép link manifest</button>' +
-      '<button class="btn" id="f-dl-manifest">Tải manifest.plist</button>' +
-      '<button class="btn" id="f-dl-page">Tải trang cài đặt tự host</button></div>' +
-      '<p class="muted small">Trang cài đặt tự host là một file HTML chứa nút cài + QR, ' +
-      'bạn đặt nó cùng manifest và IPA trên bất kỳ hosting HTTPS nào cũng được.</p>';
-    $('f-copy-itms').addEventListener('click', function () { copyText(itms, this); });
-    $('f-copy-manifest').addEventListener('click', function () { copyText(manifestUrl, this); });
-    $('f-dl-manifest').addEventListener('click', function () {
-      downloadBlob('manifest.plist', manifest, 'text/x-plist');
-    });
-    $('f-dl-page').addEventListener('click', function () {
-      var page = '<!DOCTYPE html><html lang="vi"><head><meta charset="utf-8">' +
-        '<meta name="viewport" content="width=device-width, initial-scale=1">' +
-        '<title>Cài đặt ' + esc(name) + '</title>' +
-        '<style>body{font-family:system-ui,sans-serif;text-align:center;padding:24px}' +
-        '.btn{display:inline-block;background:#e8590c;color:#fff;font-weight:700;' +
-        'font-size:1.25rem;padding:14px 44px;border-radius:10px;text-decoration:none}</style>' +
-        '</head><body><h1>' + esc(name) + '</h1>' +
-        '<p>Phiên bản ' + esc(version) + ' · ' + esc(bid) + '</p>' +
-        '<p><a class="btn" href="' + esc(itms) + '">Cài đặt</a></p>' + qrHtml(itms) +
-        '<p>Sau khi cài, nếu iPhone báo chưa tin cậy: Cài đặt → Cài đặt chung → ' +
-        'VPN &amp; Quản lý thiết bị → chọn chứng chỉ → Tin cậy.</p></body></html>';
-      downloadBlob('cai-dat-' + bid + '.html', page, 'text/html');
+    $('f-result').innerHTML = '<p class="muted">Đang tạo link cài rút gọn cho mã QR…</p>';
+    // Link itms-services đầy đủ thường vượt sức chứa QR (~213 byte) nên QR mã
+    // hóa link rút gọn /s/<token> do máy chủ tạo; trang đó dẫn tới nút cài.
+    fetch('/api/short-link', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ ipa: ipa, bid: bid, name: name, version: version, icon: icon }),
+    }).then(function (res) {
+      return res.json().then(function (body) {
+        if (!res.ok) throw new Error(body.error || ('Lỗi ' + res.status));
+        return body;
+      });
+    }).catch(function () { return null; }).then(function (short) {
+      var shortUrl = short && short.shortUrl;
+      var qrTarget = shortUrl || itms;
+      $('f-result').innerHTML =
+        '<p class="muted">Mở link này bằng <strong>Safari trên iPhone</strong> rồi bấm Cài đặt, ' +
+        'hoặc quét mã QR bằng iPhone:</p>' +
+        '<div class="row" style="justify-content:center"><a class="btn primary big" href="' +
+        esc(itms) + '">Cài đặt ' + esc(name) + '</a></div>' +
+        qrHtml(qrTarget) +
+        (shortUrl
+          ? '<label>Link cài rút gọn (mã QR trỏ tới đây)<input readonly id="f-short" value="' + esc(shortUrl) + '"></label>'
+          : '') +
+        '<label>Link cài đặt (itms-services)<input readonly id="f-itms" value="' + esc(itms) + '"></label>' +
+        '<label>Link manifest.plist<input readonly id="f-manifest" value="' + esc(manifestUrl) + '"></label>' +
+        '<div class="row">' +
+        (shortUrl ? '<button class="btn" id="f-copy-short">Sao chép link rút gọn</button>' : '') +
+        '<button class="btn" id="f-copy-itms">Sao chép link cài</button>' +
+        '<button class="btn" id="f-copy-manifest">Sao chép link manifest</button>' +
+        '<button class="btn" id="f-dl-manifest">Tải manifest.plist</button>' +
+        '<button class="btn" id="f-dl-page">Tải trang cài đặt tự host</button></div>' +
+        '<p class="muted small">Trang cài đặt tự host là một file HTML chứa nút cài + QR, ' +
+        'bạn đặt nó cùng manifest và IPA trên bất kỳ hosting HTTPS nào cũng được.</p>';
+      if (shortUrl) $('f-copy-short').addEventListener('click', function () { copyText(shortUrl, this); });
+      $('f-copy-itms').addEventListener('click', function () { copyText(itms, this); });
+      $('f-copy-manifest').addEventListener('click', function () { copyText(manifestUrl, this); });
+      $('f-dl-manifest').addEventListener('click', function () {
+        downloadBlob('manifest.plist', manifest, 'text/x-plist');
+      });
+      $('f-dl-page').addEventListener('click', function () {
+        var page = '<!DOCTYPE html><html lang="vi"><head><meta charset="utf-8">' +
+          '<meta name="viewport" content="width=device-width, initial-scale=1">' +
+          '<title>Cài đặt ' + esc(name) + '</title>' +
+          '<style>body{font-family:system-ui,sans-serif;text-align:center;padding:24px}' +
+          '.btn{display:inline-block;background:#e8590c;color:#fff;font-weight:700;' +
+          'font-size:1.25rem;padding:14px 44px;border-radius:10px;text-decoration:none}</style>' +
+          '</head><body><h1>' + esc(name) + '</h1>' +
+          '<p>Phiên bản ' + esc(version) + ' · ' + esc(bid) + '</p>' +
+          '<p><a class="btn" href="' + esc(itms) + '">Cài đặt</a></p>' + qrHtml(qrTarget) +
+          '<p>Sau khi cài, nếu iPhone báo chưa tin cậy: Cài đặt → Cài đặt chung → ' +
+          'VPN &amp; Quản lý thiết bị → chọn chứng chỉ → Tin cậy.</p></body></html>';
+        downloadBlob('cai-dat-' + bid + '.html', page, 'text/html');
+      });
     });
   });
 
-  // ---------- 3. Tải IPA lên kho R2 ----------
+  // ---------- 3. Lưu IPA trên MediaFire ----------
+  var mfBtn = $('mf-create');
+  if (mfBtn) mfBtn.addEventListener('click', function () {
+    var link = $('mf-url').value.trim();
+    $('mf-error').textContent = '';
+    $('mf-result').innerHTML = '';
+    try {
+      if (core.parseMediaFireUrl) core.parseMediaFireUrl(link);
+    } catch (e) {
+      $('mf-error').textContent = e.message;
+      return;
+    }
+    mfBtn.disabled = true;
+    $('mf-result').innerHTML = '<p class="muted">Đang kiểm tra file trên MediaFire và phân tích IPA…</p>';
+    fetch('/api/mediafire/resolve', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ url: link }),
+    }).then(function (res) {
+      return res.json().then(function (body) {
+        if (!res.ok) throw new Error(body.error || ('Lỗi ' + res.status));
+        return body;
+      });
+    }).then(function (body) {
+      var app = body.app;
+      var head = app
+        ? '<div class="result">' +
+          (app.hasIcon ? '<img class="app-icon" alt="Icon" src="/mf/' + body.quickkey + '/icon.png">' : '') +
+          '<div><strong>' + esc(app.name) + '</strong> ' + esc(app.version) + '<br>' +
+          '<span class="muted small">' + esc(app.bundleId) + ' · ' +
+          esc(core.formatBytes(app.size)) + '</span></div></div>' +
+          (app.warnings && app.warnings.length
+            ? '<div class="warn"><strong>Lưu ý:</strong><ul>' +
+              app.warnings.map(function (w) { return '<li>' + esc(w) + '</li>'; }).join('') +
+              '</ul></div>' : '')
+        : '<div class="warn"><strong>Chưa phân tích tự động được file IPA này.</strong> ' +
+          esc(body.analysisError || '') +
+          ' Mở trang cài đặt để điền tên app/Bundle ID/phiên bản thủ công.</div>';
+      $('mf-result').innerHTML = head +
+        '<p class="muted">Trang cài đặt ngắn đã sẵn sàng — quét mã QR bằng iPhone ' +
+        'hoặc mở link bằng Safari trên iPhone:</p>' +
+        qrHtml(body.installUrl) +
+        '<label>Link trang cài đặt<input readonly id="mf-link" value="' + esc(body.installUrl) + '"></label>' +
+        '<div class="row"><a class="btn primary" href="' + esc(body.installUrl) + '">Mở trang cài đặt</a>' +
+        '<button class="btn" id="mf-copy">Sao chép link</button></div>';
+      $('mf-copy').addEventListener('click', function () { copyText(body.installUrl, this); });
+    }).catch(function (err) {
+      $('mf-result').innerHTML = '';
+      $('mf-error').textContent = err.message || String(err);
+    }).finally(function () { mfBtn.disabled = false; });
+  });
+
+  // ---------- 3b. Tùy chọn phụ: tải IPA lên kho R2 ----------
   if (cfg.r2Enabled) {
     var upFile = null, upCancelled = false, upSession = null;
     wireDrop('up-drop', 'up-file', function (file) {
@@ -1504,6 +1972,7 @@ function appJsSource() {
 
 
 
+
 /** Mã JS lõi chạy trong trình duyệt, ghép từ nguồn hàm thật của lib. */
 function coreJsSource() {
   const consts = [
@@ -1517,6 +1986,7 @@ function coreJsSource() {
     ['IPA_MAX_ICON', IPA_MAX_ICON],
   ].map(([name, value]) => 'const ' + name + ' = ' + JSON.stringify(value) + ';')
     .join('\n');
+  const mfRe = 'const MEDIAFIRE_QUICKKEY_RE = ' + MEDIAFIRE_QUICKKEY_RE.toString() + ';';
   const crcTable = 'const PNG_CRC_TABLE = new Int32Array(' +
     JSON.stringify(Array.from(PNG_CRC_TABLE)) + ');';
   const fns = [
@@ -1531,12 +2001,13 @@ function coreJsSource() {
     classifyProvision, provisionWarnings, machOArchitectures, analyzeIpa,
     gfMul, rsGenerator, rsRemainder, dataCapacity, encodeDataCodewords,
     interleaveWithEc, formatBits, versionBits, encodeMatrix, qrSvg,
+    mediaFireError, parseMediaFireUrl,
   ].map((fn) => fn.toString()).join('\n');
   return '/* Lẩu IPA core — cùng lõi phân tích IPA/QR với phía server. */\n' +
-    consts + '\n' + crcTable + '\n' + fns + '\n' +
+    consts + '\n' + mfRe + '\n' + crcTable + '\n' + fns + '\n' +
     'globalThis.LauIpaCore = { analyzeIpa, encodeMatrix, qrSvg, parsePlist,\n' +
     '  parseEmbeddedPlist, buildManifestPlist, buildItmsLink, buildMobileconfig,\n' +
-    '  formatBytes, escapeHtml, bytesToBase64 };\n';
+    '  formatBytes, escapeHtml, bytesToBase64, parseMediaFireUrl };\n';
 }
 
 const UI_CSS = `
@@ -1574,7 +2045,7 @@ input,select{padding:10px;border:1px solid var(--border);border-radius:9px;font:
 .qr svg{background:#fff;border-radius:10px;padding:6px;max-width:100%;height:auto}
 table{width:100%;border-collapse:collapse;font-size:.92rem}
 th,td{border-bottom:1px solid var(--border);padding:8px;text-align:left;vertical-align:top}
-code{word-break:break-all}
+code{word-break:normal;overflow-wrap:anywhere}
 details{border:1px solid var(--border);border-radius:10px;padding:10px 14px;margin:8px 0}
 summary{cursor:pointer;font-weight:600}
 footer{max-width:860px;margin:16px auto;text-align:center}
@@ -1635,16 +2106,40 @@ tin cậy chứng chỉ ở trên.</li>
 function homeHtml(config) {
   const r2 = !!config.r2Enabled;
   const configJson = JSON.stringify({
+    mediafire: true,
     r2Enabled: r2,
     maxIpaBytes: config.maxIpaBytes,
     partSize: config.partSize,
   }).replace(/</g, '\\u003c');
+  const mediafireSection = `
+<p class="muted">Cách lưu mặc định, <strong>không cần R2</strong>: file IPA nằm
+trong tài khoản MediaFire của chính bạn, web này chỉ tạo trang cài đặt ngắn
+<code>/mf/&lt;mã-file&gt;</code> + mã QR và chuyển tiếp file khi iPhone tải.</p>
+<ol>
+<li>Tải file <code>.ipa</code> đã ký lên tài khoản MediaFire của bạn.</li>
+<li>Đặt file ở chế độ <strong>công khai</strong> (public / anyone with the
+link), không đặt mật khẩu cho file.</li>
+<li>Sao chép link file (dạng
+<code>https://www.mediafire.com/file/&lt;mã-file&gt;/ten-file.ipa/file</code>)
+và dán vào ô dưới đây.</li>
+</ol>
+<label>Link file IPA trên MediaFire
+<input type="url" id="mf-url" placeholder="https://www.mediafire.com/file/xxxxxxxxxxxx/app.ipa/file"></label>
+<div class="row"><button class="btn primary" id="mf-create">Tạo trang cài đặt từ MediaFire</button></div>
+<p class="error" id="mf-error"></p>
+<div id="mf-result"></div>
+<p class="muted small">Web không tải file lên MediaFire thay bạn được: việc đó
+cần thông tin đăng nhập/API của tài khoản MediaFire đặt làm secret của Worker,
+hiện không có và bạn không nên gửi mật khẩu qua chat. Link tải trực tiếp của
+MediaFire có thể hết hạn theo thời gian; web lấy lại link mới mỗi lần iPhone
+tải nên trang cài đặt vẫn dùng được chừng nào file còn công khai trên
+MediaFire. Giới hạn dung lượng/băng thông phụ thuộc gói MediaFire của bạn.</p>`;
   const uploadSection = r2 ? `
-<p class="muted">Tải file .ipa lên kho R2 của web này để lấy trang cài đặt riêng
+<h3>Tùy chọn phụ: tải IPA lên kho R2 của web</h3>
+<p class="muted">Kho R2 đang bật. Tải file .ipa lên đây để lấy trang cài đặt riêng
 <code>/i/&lt;mã&gt;</code> kèm mã QR. Tối đa ${escapeHtml(formatBytes(config.maxIpaBytes))},
 tải theo từng phần ${escapeHtml(formatBytes(config.partSize))}, hủy được giữa chừng.
-Web không tự tải IPA từ link ngoài về kho (tránh lạm dụng máy chủ) — hãy tải file
-về máy rồi chọn tại đây, hoặc dùng mục tạo link ở trên cho IPA đã host sẵn.</p>
+Web không tự tải IPA từ link ngoài về kho R2 (tránh lạm dụng máy chủ).</p>
 <div class="dropzone" id="up-drop">Kéo-thả file .ipa vào đây hoặc bấm để chọn
 <input type="file" id="up-file" accept=".ipa" hidden></div>
 <div class="grid2" style="margin-top:12px">
@@ -1655,26 +2150,22 @@ về máy rồi chọn tại đây, hoặc dùng mục tạo link ở trên cho 
 <input type="password" id="up-password" autocomplete="new-password"
 placeholder="Để trống nếu không đặt"></label>
 </div>
-<div class="row"><button class="btn primary" id="up-start" disabled>Tải lên và tạo link cài</button>
+<div class="row"><button class="btn primary" id="up-start" disabled>Tải lên R2 và tạo link cài</button>
 <button class="btn danger" id="up-cancel" hidden>Hủy tải lên</button></div>
 <div class="progress" hidden id="up-progress-wrap"><div id="up-progress"></div></div>
 <p class="muted small" id="up-status"></p>
 <div id="up-result"></div>`
   : `
-<div class="warn"><strong>Chưa bật kho lưu file (R2).</strong> Bản web này đang
-chạy ở chế độ không lưu file: phân tích IPA tại trình duyệt và tạo link cài cho
-IPA đã host HTTPS ở nơi khác vẫn dùng bình thường. Muốn tải IPA lên đây để lấy
-trang cài riêng, chủ web cần bật R2, tạo bucket <code>lau-ipa</code> và gắn
-binding <code>IPA_BUCKET</code> (xem README trong repo).</div>
-<div class="dropzone disabled" aria-disabled="true">Tải IPA lên kho — đang tắt vì chưa có R2</div>
-<div class="row"><button class="btn primary" disabled>Tải lên và tạo link cài</button></div>`;
+<p class="muted small">Kho R2 (tùy chọn phụ) chưa bật trên bản web này — không
+cần thiết nữa vì đã có MediaFire ở trên. Chủ web muốn bật thêm thì tạo bucket
+R2 và gắn binding trong cấu hình Worker (xem README trong repo).</p>`;
   const udidSection = r2 ? `
 <p class="muted">Tạo profile lấy UDID: cài profile trên iPhone, máy tự gửi UDID
 về web này và hiện tại đây. Token có hạn 1 giờ.</p>
 <div class="row"><button class="btn primary" id="udid-start">Tạo profile lấy UDID</button></div>
 <div id="udid-result"></div>`
   : `
-<p class="muted">Chế độ không lưu file không tự nhận UDID được. Bạn có thể tạo
+<p class="muted">Chưa bật R2 thì web không tự nhận UDID được. Bạn có thể tạo
 file profile trỏ về địa chỉ callback HTTPS của server riêng của bạn (bản
 <code>server/</code> trong repo có sẵn đầu nhận UDID), hoặc bật R2 để web này
 nhận trực tiếp.</p>
@@ -1685,13 +2176,13 @@ nhận trực tiếp.</p>
 
   return pageShell('Lẩu IPA — cài đặt app iOS từ file .ipa', `
 <header class="topbar"><span class="logo">🍲 Lẩu IPA</span>
-<span class="badge ${r2 ? 'on' : ''}">${r2 ? 'Kho R2: đã bật' : 'Chế độ không lưu file'}</span></header>
+<span class="badge on">Lưu IPA: MediaFire${r2 ? ' + R2' : ''}</span></header>
 <main>
 <section class="card">
 <h1 style="margin-top:0">Cài đặt app iOS từ file .ipa</h1>
-<p>Phân tích file .ipa ngay trong trình duyệt, tạo link cài đặt OTA
-(<code>itms-services</code>) + mã QR cho IPA đã ký và đã host HTTPS${r2 ?
-', hoặc tải IPA lên kho R2 để lấy trang cài riêng' : ''}.</p>
+<p>Phân tích file .ipa ngay trong trình duyệt, lưu IPA trên MediaFire để lấy
+trang cài đặt ngắn + mã QR, hoặc tạo link cài đặt OTA
+(<code>itms-services</code>) cho IPA đã ký và đã host HTTPS.</p>
 <div class="warn"><strong>Giới hạn thật của iOS:</strong> chỉ IPA đã ký hợp lệ
 (Enterprise, hoặc Ad Hoc/Development có đăng ký UDID của máy) mới cài qua web
 được. IPA chưa ký phải ký lại bằng chứng chỉ của bạn trên bản server VPS đi kèm
@@ -1729,7 +2220,8 @@ Web tạo manifest.plist tại địa chỉ của web này, link cài và mã QR
 </section>
 
 <section class="card">
-<h2>3. Tải IPA lên kho của web</h2>
+<h2>3. Lưu IPA trên MediaFire</h2>
+${mediafireSection}
 ${uploadSection}
 </section>
 
@@ -1796,6 +2288,85 @@ document.getElementById('copy-btn').addEventListener('click', function () {
   this.textContent = 'Đã sao chép';
 });
 </script>`);
+}
+
+/** Trang cài đặt dùng chung cho link rút gọn /s/<token> và MediaFire /mf/<mã>. */
+function genericInstallPageHtml(opts) {
+  const itms = buildItmsLink(opts.manifestUrl);
+  const warnings = (opts.warnings || []).map((w) =>
+    '<li>' + escapeHtml(w) + '</li>').join('');
+  let qr = '';
+  try { qr = '<div class="qr">' + qrSvg(opts.pageUrl, 6) + '</div>'; } catch { qr = ''; }
+  const meta = [
+    opts.version ? 'Phiên bản ' + escapeHtml(opts.version) +
+      (opts.build ? ' (build ' + escapeHtml(opts.build) + ')' : '') : '',
+    opts.size ? escapeHtml(formatBytes(opts.size)) : '',
+    opts.minIos ? 'iOS ' + escapeHtml(opts.minIos) + '+' : '',
+    opts.architectures && opts.architectures.length
+      ? escapeHtml(opts.architectures.join(', ')) : '',
+  ].filter(Boolean).join(' · ');
+  return pageShell('Cài đặt ' + opts.name + ' — Lẩu IPA', `
+<main><section class="card install-card">
+${opts.iconUrl
+    ? '<img class="app-icon" src="' + escapeHtml(opts.iconUrl) + '" alt="Icon">'
+    : '<div class="app-icon placeholder">IPA</div>'}
+<h1>${escapeHtml(opts.name)}</h1>
+${meta ? '<p class="muted">' + meta + '</p>' : ''}
+<p class="muted small">Bundle ID: <code>${escapeHtml(opts.bundleId)}</code>${opts.certExpiry ?
+    '<br>Chứng chỉ/provisioning hết hạn: ' + escapeHtml(opts.certExpiry) : ''}${opts.provisionType ?
+    ' · ' + escapeHtml(opts.provisionType) : ''}</p>
+${opts.noticeHtml || ''}
+${warnings ? '<div class="warn"><strong>Lưu ý:</strong><ul>' + warnings + '</ul></div>' : ''}
+<p id="not-ios" class="warn" hidden>Bạn không mở trang này bằng Safari trên
+iPhone/iPad. Hãy quét mã QR bằng iPhone, hoặc sao chép link rồi mở bằng Safari
+trên iPhone.</p>
+<a class="btn primary big" id="install-btn" href="${escapeHtml(itms)}">Cài đặt</a>
+<p class="muted small">Sau khi bấm Cài đặt, quay về màn hình chính để xem tiến
+trình. Nếu iPhone báo chưa tin cậy nhà phát triển: Cài đặt → Cài đặt chung →
+VPN &amp; Quản lý thiết bị → chọn chứng chỉ → Tin cậy.</p>
+${qr}
+<div class="row"><input readonly value="${escapeHtml(opts.pageUrl)}" id="page-url">
+<button class="btn" id="copy-btn">Sao chép link</button></div>
+${opts.extraHtml || ''}
+<p class="muted small"><a href="/">← Về trang chủ Lẩu IPA</a></p>
+</section></main>
+<script>
+var ua = navigator.userAgent;
+var isIos = /iPhone|iPad|iPod/.test(ua) ||
+  (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+if (!isIos) document.getElementById('not-ios').hidden = false;
+document.getElementById('copy-btn').addEventListener('click', function () {
+  var v = document.getElementById('page-url').value;
+  if (navigator.clipboard) navigator.clipboard.writeText(v);
+  this.textContent = 'Đã sao chép';
+});
+</script>`);
+}
+
+/** Trang MediaFire khi không phân tích tự động được: nhập tay thông tin app. */
+function mediaFireFallbackHtml(opts) {
+  const fb = opts.fallback || {};
+  return pageShell('Cài đặt từ MediaFire — Lẩu IPA', `
+<main><section class="card install-card">
+<div class="app-icon placeholder">IPA</div>
+<h1>Cài đặt từ MediaFire</h1>
+<div class="warn"><strong>Chưa phân tích tự động được file IPA này.</strong>
+${escapeHtml(opts.analysisError || '')}
+Hãy điền tên app, Bundle ID và phiên bản (xem ở mục phân tích IPA tại trang chủ)
+để tạo nút cài đặt. File vẫn được tải qua web này từ MediaFire khi iPhone cài.</div>
+<form method="GET" action="/mf/${escapeHtml(opts.quickkey)}" style="text-align:left">
+<label>Tên app <input type="text" name="name" required maxlength="200"
+value="${escapeHtml(fb.name || '')}" placeholder="Tên ứng dụng"></label>
+<label>Bundle ID <input type="text" name="bid" required
+value="${escapeHtml(fb.bid || '')}" placeholder="com.example.app"></label>
+<label>Phiên bản <input type="text" name="version" required
+value="${escapeHtml(fb.version || '')}" placeholder="1.0.0"></label>
+<button class="btn primary" type="submit">Tạo nút cài đặt</button>
+</form>
+<p class="muted small">File gốc: <a href="${escapeHtml(opts.mediafireUrl)}"
+rel="noopener noreferrer">mở trên MediaFire</a> ·
+<a href="/">← Về trang chủ Lẩu IPA</a></p>
+</section></main>`);
 }
 
 function passwordPageHtml(record, error) {
@@ -1902,13 +2473,15 @@ autocomplete="current-password" style="flex:1">
 
 /* ===== src/index.js ===== */
 /* Lẩu IPA — bản Cloudflare Workers.
-   Hai chế độ trong cùng một Worker:
-   - Không có binding R2: chế độ không lưu file (phân tích IPA trong trình
-     duyệt, manifest stateless cho IPA đã host HTTPS, QR, UDID profile).
-   - Có binding IPA_BUCKET (R2): thêm tải IPA lên kho, trang cài riêng,
-     UDID callback, quản trị.
+   Lưu IPA mặc định trên MediaFire (người dùng tự tải lên tài khoản của họ,
+   dán link file công khai; Worker tạo trang cài /mf/<mã>, proxy file và QR,
+   không cần R2 và không giữ thông tin đăng nhập MediaFire). Ngoài ra:
+   phân tích IPA trong trình duyệt, manifest stateless + link rút gọn /s/
+   cho IPA đã host HTTPS, UDID profile; có binding IPA_BUCKET (R2) thì thêm
+   tải IPA lên kho, trang cài riêng, UDID callback, quản trị.
    Workers không chạy được zsign/binary nên không ký lại tại đây; ký lại dùng
    bản server VPS/Docker trong thư mục server/ của repo. */
+
 
 
 
@@ -2091,9 +2664,9 @@ function expiryFromChoice(choice) {
   return undefined; // lựa chọn không hợp lệ
 }
 const R2_DISABLED_MSG =
-  'Kho lưu file (R2) chưa được bật trên bản web này. Chủ web cần bật R2, ' +
-  'tạo bucket lau-ipa và gắn binding IPA_BUCKET (xem README). ' +
-  'Phân tích IPA và tạo link cho IPA đã host HTTPS vẫn dùng được.';
+  'Kho R2 (tùy chọn phụ) chưa được bật trên bản web này. Hãy lưu IPA trên ' +
+  'MediaFire ở mục 3 của trang chủ — cách đó không cần R2. Chủ web muốn bật ' +
+  'thêm R2 thì tạo bucket và gắn binding trong cấu hình Worker (xem README).';
 
 /* ---------- Manifest stateless + QR + UDID profile (không cần R2) ---------- */
 function validateHttpsUrl(value, label) {
@@ -2108,32 +2681,287 @@ function validateHttpsUrl(value, label) {
   if (url.username || url.password) return label + ' không được chứa tài khoản/mật khẩu';
   return null;
 }
-function statelessManifest(url) {
-  const ipa = url.searchParams.get('ipa') || '';
-  const bid = url.searchParams.get('bid') || '';
-  const name = url.searchParams.get('name') || '';
-  const version = url.searchParams.get('version') || '';
-  const icon = url.searchParams.get('icon') || '';
-  let err = validateHttpsUrl(ipa, 'Link IPA');
-  if (!err && icon) err = validateHttpsUrl(icon, 'Link icon');
-  if (!err && (!/^[A-Za-z0-9][A-Za-z0-9.-]{0,254}$/.test(bid) || bid.includes('..'))) {
-    err = 'Bundle ID (bid) không hợp lệ';
+function validateAppFields(bid, name, version) {
+  if (!/^[A-Za-z0-9][A-Za-z0-9.-]{0,254}$/.test(bid || '') ||
+      String(bid).includes('..')) {
+    return 'Bundle ID (bid) không hợp lệ';
   }
-  if (!err && (!name || name.length > 200 || /[\u0000-\u001f\u007f]/.test(name))) {
-    err = 'Tên app (name) không hợp lệ (1–200 ký tự)';
+  if (!name || name.length > 200 || /[\u0000-\u001f\u007f]/.test(name)) {
+    return 'Tên app (name) không hợp lệ (1–200 ký tự)';
   }
-  if (!err && !/^[A-Za-z0-9][A-Za-z0-9._+-]{0,63}$/.test(version)) {
-    err = 'Phiên bản (version) không hợp lệ';
+  if (!/^[A-Za-z0-9][A-Za-z0-9._+-]{0,63}$/.test(version || '')) {
+    return 'Phiên bản (version) không hợp lệ';
   }
-  if (err) return errorJson(400, err);
-  const body = buildManifestPlist({
-    ipaUrl: ipa, iconUrl: icon || null, bundleId: bid, version, name,
-  });
-  return respond(body, 200, {
+  return null;
+}
+function validateInstallParams(params) {
+  let err = validateHttpsUrl(params.ipa, 'Link IPA');
+  if (!err && params.icon) err = validateHttpsUrl(params.icon, 'Link icon');
+  if (!err) err = validateAppFields(params.bid, params.name, params.version);
+  return err;
+}
+function manifestResponse(params) {
+  return respond(buildManifestPlist({
+    ipaUrl: params.ipa, iconUrl: params.icon || null,
+    bundleId: params.bid, version: params.version, name: params.name,
+  }), 200, {
     'Content-Type': 'text/x-plist; charset=utf-8',
     'Cache-Control': 'no-store',
   });
 }
+function statelessManifest(url) {
+  const params = {
+    ipa: url.searchParams.get('ipa') || '',
+    bid: url.searchParams.get('bid') || '',
+    name: url.searchParams.get('name') || '',
+    version: url.searchParams.get('version') || '',
+    icon: url.searchParams.get('icon') || '',
+  };
+  const err = validateInstallParams(params);
+  if (err) return errorJson(400, err);
+  return manifestResponse(params);
+}
+
+/* Link cài rút gọn /s/<token> cho mã QR: token chứa tham số manifest đã nén
+   + checksum (xem lib/util.js). QR mã hóa URL ngắn này thay vì link
+   itms-services dài vượt sức chứa QR. */
+async function handleShortLinkCreate(request, env) {
+  const body = await readJsonBody(request, 16384);
+  const params = {
+    ipa: typeof body.ipa === 'string' ? body.ipa.trim() : '',
+    bid: typeof body.bid === 'string' ? body.bid.trim() : '',
+    name: typeof body.name === 'string' ? body.name.trim() : '',
+    version: typeof body.version === 'string' ? body.version.trim() : '',
+    icon: typeof body.icon === 'string' ? body.icon.trim() : '',
+  };
+  const err = validateInstallParams(params);
+  if (err) return errorJson(400, err);
+  const token = await encodeInstallToken(params);
+  const origin = originOf(request, env);
+  const shortUrl = origin + '/s/' + token;
+  return jsonResponse({
+    token, shortUrl,
+    manifestUrl: shortUrl + '/manifest.plist',
+    itmsLink: buildItmsLink(shortUrl + '/manifest.plist'),
+  }, 201);
+}
+async function handleShortLinkRoutes(request, env, parts) {
+  const origin = originOf(request, env);
+  let params;
+  try {
+    params = await decodeInstallToken(parts[1] || '');
+  } catch (err) {
+    return htmlResponse(pageShell('Link cài không hợp lệ — Lẩu IPA',
+      '<main><section class="card"><h1>Link cài không hợp lệ</h1><p>' +
+      escapeHtml(err.message) +
+      '</p><p><a href="/">Về trang chủ</a></p></section></main>'), 400);
+  }
+  const err = validateInstallParams(params);
+  if (err) return errorJson(400, err);
+  if (request.method === 'GET' && parts.length === 2) {
+    const shortUrl = origin + '/s/' + parts[1];
+    return htmlResponse(genericInstallPageHtml({
+      name: params.name, bundleId: params.bid, version: params.version,
+      iconUrl: params.icon || null,
+      manifestUrl: shortUrl + '/manifest.plist',
+      pageUrl: shortUrl,
+    }));
+  }
+  if ((request.method === 'GET' || request.method === 'HEAD') &&
+      parts[2] === 'manifest.plist') {
+    const res = manifestResponse(params);
+    return request.method === 'HEAD'
+      ? respond(null, 200, Object.fromEntries(res.headers)) : res;
+  }
+  return errorJson(404, 'Không tìm thấy trang');
+}
+
+/* ---------- Lưu IPA trên MediaFire (mặc định, không cần R2) ---------- */
+function mediaFirePublicApp(analysis) {
+  if (!analysis) return null;
+  const { icon, ...rest } = analysis;
+  return { ...rest, hasIcon: !!icon, sizeHuman: formatBytes(analysis.size) };
+}
+async function handleMediaFireResolve(request, env) {
+  const cfg = config(env);
+  if (rateLimited(clientIp(request), cfg.rateLimitPerHour * 3)) {
+    return errorJson(429, 'Bạn kiểm tra link MediaFire quá nhiều lần, hãy thử lại sau');
+  }
+  const body = await readJsonBody(request, 16384);
+  let parsed;
+  try {
+    parsed = parseMediaFireUrl(typeof body.url === 'string' ? body.url : '');
+  } catch (err) {
+    return errorJson(err.status || 400, err.message);
+  }
+  const origin = originOf(request, env);
+  let analysis = null;
+  let analysisError = null;
+  try {
+    analysis = await analyzeMediaFireIpa(parsed.quickkey);
+  } catch (err) {
+    analysisError = err.message;
+    // Phân biệt lỗi link/file (xóa, riêng tư, captcha) với lỗi phân tích:
+    // lỗi link thì báo thẳng để người dùng sửa, không tạo trang cài hỏng.
+    if (err.status === 400 || err.status === 403 || err.status === 404) {
+      return errorJson(err.status, err.message);
+    }
+  }
+  return jsonResponse({
+    quickkey: parsed.quickkey,
+    mediafireUrl: parsed.fileUrl,
+    installUrl: origin + '/mf/' + parsed.quickkey,
+    app: mediaFirePublicApp(analysis),
+    analysisError,
+  }, 201);
+}
+async function handleMediaFireRoutes(request, env, parts, url) {
+  const origin = originOf(request, env);
+  const quickkey = parts[1] || '';
+  if (!MEDIAFIRE_QUICKKEY_RE.test(quickkey)) {
+    return errorJson(400, 'Mã file (quickkey) MediaFire không hợp lệ');
+  }
+  const pageUrl = origin + '/mf/' + quickkey;
+  const mediafireUrl = 'https://www.mediafire.com/file/' + quickkey + '/file';
+
+  if ((request.method === 'GET' || request.method === 'HEAD') &&
+      parts[2] === 'file.ipa') {
+    let resolved;
+    try {
+      resolved = await resolveMediaFireDirect(quickkey);
+    } catch (err) {
+      return errorJson(err.status || 502, err.message);
+    }
+    const headers = { 'User-Agent': MEDIAFIRE_UA };
+    const range = request.headers.get('range');
+    if (range && request.method === 'GET') headers.Range = range;
+    let upstream;
+    try {
+      upstream = await fetchMediaFireDirect(resolved.directUrl, {
+        method: request.method, headers,
+      });
+    } catch (err) {
+      return errorJson(err.status || 502, err.message);
+    }
+    if (upstream.status !== 200 && upstream.status !== 206) {
+      if (upstream.body) await upstream.body.cancel().catch(() => {});
+      if (upstream.status === 416) {
+        return respond(null, 416, {
+          'Content-Range': upstream.headers.get('content-range') || 'bytes */*',
+        });
+      }
+      return errorJson(502,
+        'MediaFire từ chối tải file (HTTP ' + upstream.status + '). ' +
+        'File có thể đã bị xóa, để riêng tư hoặc link tải đã hết hạn — ' +
+        'hãy thử lại sau ít phút.');
+    }
+    const fileName = (resolved.fileName || (quickkey + '.ipa'))
+      .replace(/[^A-Za-z0-9._-]+/g, '_');
+    const outHeaders = {
+      'Content-Type': 'application/octet-stream',
+      'Content-Disposition': 'attachment; filename="' +
+        (fileName.toLowerCase().endsWith('.ipa') ? fileName : fileName + '.ipa') + '"',
+      'Accept-Ranges': 'bytes',
+      'Cache-Control': 'private, no-store',
+    };
+    for (const h of ['content-length', 'content-range']) {
+      const v = upstream.headers.get(h);
+      if (v) outHeaders[h] = v;
+    }
+    return respond(request.method === 'HEAD' ? null : upstream.body,
+      upstream.status, outHeaders);
+  }
+
+  // Phân tích (có cache trong isolate); lỗi phân tích -> phương án nhập tay.
+  let analysis = null;
+  let analysisError = null;
+  try {
+    analysis = await analyzeMediaFireIpa(quickkey);
+  } catch (err) {
+    analysisError = err;
+  }
+  const fallback = {
+    bid: url.searchParams.get('bid') || '',
+    name: url.searchParams.get('name') || '',
+    version: url.searchParams.get('version') || '',
+  };
+  const fallbackValid = !validateAppFields(
+    fallback.bid, fallback.name, fallback.version);
+  const app = analysis
+    ? {
+        name: analysis.name, bundleId: analysis.bundleId,
+        version: analysis.version, build: analysis.build,
+        size: analysis.size, minIos: analysis.minIos,
+        architectures: analysis.architectures,
+        warnings: analysis.warnings,
+        certExpiry: analysis.provision && analysis.provision.expiresAt
+          ? analysis.provision.expiresAt.slice(0, 10) : null,
+        provisionType: analysis.provision ? analysis.provision.type : null,
+        iconUrl: analysis.icon ? pageUrl + '/icon.png' : null,
+      }
+    : (fallbackValid
+        ? { ...fallback, bundleId: fallback.bid, warnings: [], iconUrl: null }
+        : null);
+
+  if (request.method === 'GET' && parts.length === 2) {
+    if (!app && analysisError &&
+        (analysisError.status === 403 || analysisError.status === 404)) {
+      return htmlResponse(pageShell('Không tải được file MediaFire — Lẩu IPA',
+        '<main><section class="card"><h1>Không tải được file MediaFire</h1><p>' +
+        escapeHtml(analysisError.message) +
+        '</p><p>File gốc: <a href="' + escapeHtml(mediafireUrl) +
+        '" rel="noopener noreferrer">mở trên MediaFire</a> · ' +
+        '<a href="/">Về trang chủ</a></p></section></main>'),
+        analysisError.status);
+    }
+    if (!app) {
+      return htmlResponse(mediaFireFallbackHtml({
+        quickkey, mediafireUrl, fallback,
+        analysisError: analysisError ? analysisError.message : '',
+      }));
+    }
+    const notice = analysis ? '' :
+      '<div class="warn"><strong>Thông tin app do người tạo link nhập tay</strong> ' +
+      'vì web chưa phân tích tự động được file trên MediaFire' +
+      (analysisError ? ' (' + escapeHtml(analysisError.message) + ')' : '') +
+      '. Hãy chắc chắn Bundle ID/phiên bản đúng với file IPA.</div>';
+    const qs = analysis ? '' : '?' + new URLSearchParams(fallback).toString();
+    return htmlResponse(genericInstallPageHtml({
+      ...app,
+      manifestUrl: pageUrl + '/manifest.plist' + qs,
+      pageUrl: pageUrl + qs,
+      noticeHtml: notice,
+      extraHtml: '<p class="muted small">File IPA lưu trên MediaFire: ' +
+        '<a href="' + escapeHtml(mediafireUrl) + '" rel="noopener noreferrer">' +
+        'mở file gốc trên MediaFire</a></p>',
+    }));
+  }
+  if ((request.method === 'GET' || request.method === 'HEAD') &&
+      parts[2] === 'manifest.plist') {
+    if (!app) {
+      return errorJson(400,
+        'Chưa có thông tin app để tạo manifest: web không phân tích tự động ' +
+        'được file MediaFire này và link thiếu bid/name/version hợp lệ. ' +
+        'Hãy mở trang cài đặt để điền thông tin.');
+    }
+    const res = manifestResponse({
+      ipa: pageUrl + '/file.ipa',
+      icon: app.iconUrl || '',
+      bid: app.bundleId, version: app.version, name: app.name,
+    });
+    return request.method === 'HEAD'
+      ? respond(null, 200, Object.fromEntries(res.headers)) : res;
+  }
+  if (request.method === 'GET' && parts[2] === 'icon.png') {
+    if (!analysis || !analysis.icon) return errorJson(404, 'App không có icon');
+    return respond(analysis.icon, 200, {
+      'Content-Type': 'image/png',
+      'Cache-Control': 'public, max-age=3600',
+    });
+  }
+  return errorJson(404, 'Không tìm thấy trang');
+}
+
 function qrEndpoint(url) {
   const text = url.searchParams.get('text') || '';
   if (new TextEncoder().encode(text).length > 213) {
@@ -2628,10 +3456,11 @@ async function handleFetch(request, env) {
       });
     }
     if (request.method === 'GET' && url.pathname === '/healthz') {
-      return jsonResponse({ ok: true, r2Enabled, version: '1.0.0' });
+      return jsonResponse({ ok: true, r2Enabled, version: '1.1.0' });
     }
     if (request.method === 'GET' && url.pathname === '/api/config') {
       return jsonResponse({
+        mediafire: true,
         r2Enabled,
         maxIpaBytes: cfg.maxIpaBytes,
         maxIpaHuman: formatBytes(cfg.maxIpaBytes),
@@ -2653,6 +3482,18 @@ async function handleFetch(request, env) {
     if (request.method === 'GET' && url.pathname === '/admin') {
       return htmlResponse(adminHtml());
     }
+    if (request.method === 'POST' && url.pathname === '/api/short-link') {
+      return await handleShortLinkCreate(request, env);
+    }
+    if (parts[0] === 's' && parts[1]) {
+      return await handleShortLinkRoutes(request, env, parts);
+    }
+    if (request.method === 'POST' && url.pathname === '/api/mediafire/resolve') {
+      return await handleMediaFireResolve(request, env);
+    }
+    if (parts[0] === 'mf' && parts[1]) {
+      return await handleMediaFireRoutes(request, env, parts, url);
+    }
 
     const needsR2 =
       (parts[0] === 'api' && parts[1] === 'uploads') ||
@@ -2663,7 +3504,7 @@ async function handleFetch(request, env) {
     if (needsR2 && !r2Enabled) {
       if (parts[0] === 'i') {
         return htmlResponse(pageShell('Chưa bật kho lưu file — Lẩu IPA',
-          '<main><section class="card"><h1>Chưa bật kho lưu file (R2)</h1><p>' +
+          '<main><section class="card"><h1>Kho R2 chưa bật</h1><p>' +
           escapeHtml(R2_DISABLED_MSG) +
           '</p><p><a href="/">Về trang chủ</a></p></section></main>'), 503);
       }

@@ -2,7 +2,8 @@
 
 > Đây là bản **server VPS/Docker** trong repo Lẩu IPA (thư mục `server/`), dùng
 > để ký lại IPA bằng zsign và host file. Bản **Cloudflare Workers** ở thư mục
-> `worker/` chạy phân tích/manifest/QR và kho R2 nhưng không ký được. Xem
+> `worker/` chạy phân tích/manifest/QR, lưu IPA trên MediaFire (R2 tùy chọn)
+> nhưng không ký được. Xem
 > README ở gốc repo để chọn bản phù hợp.
 
 Web tự host để cài ứng dụng iOS từ file `.ipa` qua Safari: tải IPA lên (theo từng phần,

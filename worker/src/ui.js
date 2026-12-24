@@ -28,6 +28,9 @@ import {
   gfMul, rsGenerator, rsRemainder, dataCapacity, encodeDataCodewords,
   interleaveWithEc, formatBits, versionBits,
 } from './lib/qr.js';
+import {
+  mediaFireError, parseMediaFireUrl, MEDIAFIRE_QUICKKEY_RE,
+} from './lib/mediafire.js';
 
 /** Mã JS lõi chạy trong trình duyệt, ghép từ nguồn hàm thật của lib. */
 function coreJsSource() {
@@ -42,6 +45,7 @@ function coreJsSource() {
     ['IPA_MAX_ICON', IPA_MAX_ICON],
   ].map(([name, value]) => 'const ' + name + ' = ' + JSON.stringify(value) + ';')
     .join('\n');
+  const mfRe = 'const MEDIAFIRE_QUICKKEY_RE = ' + MEDIAFIRE_QUICKKEY_RE.toString() + ';';
   const crcTable = 'const PNG_CRC_TABLE = new Int32Array(' +
     JSON.stringify(Array.from(PNG_CRC_TABLE)) + ');';
   const fns = [
@@ -56,12 +60,13 @@ function coreJsSource() {
     classifyProvision, provisionWarnings, machOArchitectures, analyzeIpa,
     gfMul, rsGenerator, rsRemainder, dataCapacity, encodeDataCodewords,
     interleaveWithEc, formatBits, versionBits, encodeMatrix, qrSvg,
+    mediaFireError, parseMediaFireUrl,
   ].map((fn) => fn.toString()).join('\n');
   return '/* Lẩu IPA core — cùng lõi phân tích IPA/QR với phía server. */\n' +
-    consts + '\n' + crcTable + '\n' + fns + '\n' +
+    consts + '\n' + mfRe + '\n' + crcTable + '\n' + fns + '\n' +
     'globalThis.LauIpaCore = { analyzeIpa, encodeMatrix, qrSvg, parsePlist,\n' +
     '  parseEmbeddedPlist, buildManifestPlist, buildItmsLink, buildMobileconfig,\n' +
-    '  formatBytes, escapeHtml, bytesToBase64 };\n';
+    '  formatBytes, escapeHtml, bytesToBase64, parseMediaFireUrl };\n';
 }
 
 const UI_CSS = `
@@ -99,7 +104,7 @@ input,select{padding:10px;border:1px solid var(--border);border-radius:9px;font:
 .qr svg{background:#fff;border-radius:10px;padding:6px;max-width:100%;height:auto}
 table{width:100%;border-collapse:collapse;font-size:.92rem}
 th,td{border-bottom:1px solid var(--border);padding:8px;text-align:left;vertical-align:top}
-code{word-break:break-all}
+code{word-break:normal;overflow-wrap:anywhere}
 details{border:1px solid var(--border);border-radius:10px;padding:10px 14px;margin:8px 0}
 summary{cursor:pointer;font-weight:600}
 footer{max-width:860px;margin:16px auto;text-align:center}
@@ -160,16 +165,40 @@ tin cậy chứng chỉ ở trên.</li>
 function homeHtml(config) {
   const r2 = !!config.r2Enabled;
   const configJson = JSON.stringify({
+    mediafire: true,
     r2Enabled: r2,
     maxIpaBytes: config.maxIpaBytes,
     partSize: config.partSize,
   }).replace(/</g, '\\u003c');
+  const mediafireSection = `
+<p class="muted">Cách lưu mặc định, <strong>không cần R2</strong>: file IPA nằm
+trong tài khoản MediaFire của chính bạn, web này chỉ tạo trang cài đặt ngắn
+<code>/mf/&lt;mã-file&gt;</code> + mã QR và chuyển tiếp file khi iPhone tải.</p>
+<ol>
+<li>Tải file <code>.ipa</code> đã ký lên tài khoản MediaFire của bạn.</li>
+<li>Đặt file ở chế độ <strong>công khai</strong> (public / anyone with the
+link), không đặt mật khẩu cho file.</li>
+<li>Sao chép link file (dạng
+<code>https://www.mediafire.com/file/&lt;mã-file&gt;/ten-file.ipa/file</code>)
+và dán vào ô dưới đây.</li>
+</ol>
+<label>Link file IPA trên MediaFire
+<input type="url" id="mf-url" placeholder="https://www.mediafire.com/file/xxxxxxxxxxxx/app.ipa/file"></label>
+<div class="row"><button class="btn primary" id="mf-create">Tạo trang cài đặt từ MediaFire</button></div>
+<p class="error" id="mf-error"></p>
+<div id="mf-result"></div>
+<p class="muted small">Web không tải file lên MediaFire thay bạn được: việc đó
+cần thông tin đăng nhập/API của tài khoản MediaFire đặt làm secret của Worker,
+hiện không có và bạn không nên gửi mật khẩu qua chat. Link tải trực tiếp của
+MediaFire có thể hết hạn theo thời gian; web lấy lại link mới mỗi lần iPhone
+tải nên trang cài đặt vẫn dùng được chừng nào file còn công khai trên
+MediaFire. Giới hạn dung lượng/băng thông phụ thuộc gói MediaFire của bạn.</p>`;
   const uploadSection = r2 ? `
-<p class="muted">Tải file .ipa lên kho R2 của web này để lấy trang cài đặt riêng
+<h3>Tùy chọn phụ: tải IPA lên kho R2 của web</h3>
+<p class="muted">Kho R2 đang bật. Tải file .ipa lên đây để lấy trang cài đặt riêng
 <code>/i/&lt;mã&gt;</code> kèm mã QR. Tối đa ${escapeHtml(formatBytes(config.maxIpaBytes))},
 tải theo từng phần ${escapeHtml(formatBytes(config.partSize))}, hủy được giữa chừng.
-Web không tự tải IPA từ link ngoài về kho (tránh lạm dụng máy chủ) — hãy tải file
-về máy rồi chọn tại đây, hoặc dùng mục tạo link ở trên cho IPA đã host sẵn.</p>
+Web không tự tải IPA từ link ngoài về kho R2 (tránh lạm dụng máy chủ).</p>
 <div class="dropzone" id="up-drop">Kéo-thả file .ipa vào đây hoặc bấm để chọn
 <input type="file" id="up-file" accept=".ipa" hidden></div>
 <div class="grid2" style="margin-top:12px">
@@ -180,26 +209,22 @@ về máy rồi chọn tại đây, hoặc dùng mục tạo link ở trên cho 
 <input type="password" id="up-password" autocomplete="new-password"
 placeholder="Để trống nếu không đặt"></label>
 </div>
-<div class="row"><button class="btn primary" id="up-start" disabled>Tải lên và tạo link cài</button>
+<div class="row"><button class="btn primary" id="up-start" disabled>Tải lên R2 và tạo link cài</button>
 <button class="btn danger" id="up-cancel" hidden>Hủy tải lên</button></div>
 <div class="progress" hidden id="up-progress-wrap"><div id="up-progress"></div></div>
 <p class="muted small" id="up-status"></p>
 <div id="up-result"></div>`
   : `
-<div class="warn"><strong>Chưa bật kho lưu file (R2).</strong> Bản web này đang
-chạy ở chế độ không lưu file: phân tích IPA tại trình duyệt và tạo link cài cho
-IPA đã host HTTPS ở nơi khác vẫn dùng bình thường. Muốn tải IPA lên đây để lấy
-trang cài riêng, chủ web cần bật R2, tạo bucket <code>lau-ipa</code> và gắn
-binding <code>IPA_BUCKET</code> (xem README trong repo).</div>
-<div class="dropzone disabled" aria-disabled="true">Tải IPA lên kho — đang tắt vì chưa có R2</div>
-<div class="row"><button class="btn primary" disabled>Tải lên và tạo link cài</button></div>`;
+<p class="muted small">Kho R2 (tùy chọn phụ) chưa bật trên bản web này — không
+cần thiết nữa vì đã có MediaFire ở trên. Chủ web muốn bật thêm thì tạo bucket
+R2 và gắn binding trong cấu hình Worker (xem README trong repo).</p>`;
   const udidSection = r2 ? `
 <p class="muted">Tạo profile lấy UDID: cài profile trên iPhone, máy tự gửi UDID
 về web này và hiện tại đây. Token có hạn 1 giờ.</p>
 <div class="row"><button class="btn primary" id="udid-start">Tạo profile lấy UDID</button></div>
 <div id="udid-result"></div>`
   : `
-<p class="muted">Chế độ không lưu file không tự nhận UDID được. Bạn có thể tạo
+<p class="muted">Chưa bật R2 thì web không tự nhận UDID được. Bạn có thể tạo
 file profile trỏ về địa chỉ callback HTTPS của server riêng của bạn (bản
 <code>server/</code> trong repo có sẵn đầu nhận UDID), hoặc bật R2 để web này
 nhận trực tiếp.</p>
@@ -210,13 +235,13 @@ nhận trực tiếp.</p>
 
   return pageShell('Lẩu IPA — cài đặt app iOS từ file .ipa', `
 <header class="topbar"><span class="logo">🍲 Lẩu IPA</span>
-<span class="badge ${r2 ? 'on' : ''}">${r2 ? 'Kho R2: đã bật' : 'Chế độ không lưu file'}</span></header>
+<span class="badge on">Lưu IPA: MediaFire${r2 ? ' + R2' : ''}</span></header>
 <main>
 <section class="card">
 <h1 style="margin-top:0">Cài đặt app iOS từ file .ipa</h1>
-<p>Phân tích file .ipa ngay trong trình duyệt, tạo link cài đặt OTA
-(<code>itms-services</code>) + mã QR cho IPA đã ký và đã host HTTPS${r2 ?
-', hoặc tải IPA lên kho R2 để lấy trang cài riêng' : ''}.</p>
+<p>Phân tích file .ipa ngay trong trình duyệt, lưu IPA trên MediaFire để lấy
+trang cài đặt ngắn + mã QR, hoặc tạo link cài đặt OTA
+(<code>itms-services</code>) cho IPA đã ký và đã host HTTPS.</p>
 <div class="warn"><strong>Giới hạn thật của iOS:</strong> chỉ IPA đã ký hợp lệ
 (Enterprise, hoặc Ad Hoc/Development có đăng ký UDID của máy) mới cài qua web
 được. IPA chưa ký phải ký lại bằng chứng chỉ của bạn trên bản server VPS đi kèm
@@ -254,7 +279,8 @@ Web tạo manifest.plist tại địa chỉ của web này, link cài và mã QR
 </section>
 
 <section class="card">
-<h2>3. Tải IPA lên kho của web</h2>
+<h2>3. Lưu IPA trên MediaFire</h2>
+${mediafireSection}
 ${uploadSection}
 </section>
 
@@ -321,6 +347,85 @@ document.getElementById('copy-btn').addEventListener('click', function () {
   this.textContent = 'Đã sao chép';
 });
 </script>`);
+}
+
+/** Trang cài đặt dùng chung cho link rút gọn /s/<token> và MediaFire /mf/<mã>. */
+function genericInstallPageHtml(opts) {
+  const itms = buildItmsLink(opts.manifestUrl);
+  const warnings = (opts.warnings || []).map((w) =>
+    '<li>' + escapeHtml(w) + '</li>').join('');
+  let qr = '';
+  try { qr = '<div class="qr">' + qrSvg(opts.pageUrl, 6) + '</div>'; } catch { qr = ''; }
+  const meta = [
+    opts.version ? 'Phiên bản ' + escapeHtml(opts.version) +
+      (opts.build ? ' (build ' + escapeHtml(opts.build) + ')' : '') : '',
+    opts.size ? escapeHtml(formatBytes(opts.size)) : '',
+    opts.minIos ? 'iOS ' + escapeHtml(opts.minIos) + '+' : '',
+    opts.architectures && opts.architectures.length
+      ? escapeHtml(opts.architectures.join(', ')) : '',
+  ].filter(Boolean).join(' · ');
+  return pageShell('Cài đặt ' + opts.name + ' — Lẩu IPA', `
+<main><section class="card install-card">
+${opts.iconUrl
+    ? '<img class="app-icon" src="' + escapeHtml(opts.iconUrl) + '" alt="Icon">'
+    : '<div class="app-icon placeholder">IPA</div>'}
+<h1>${escapeHtml(opts.name)}</h1>
+${meta ? '<p class="muted">' + meta + '</p>' : ''}
+<p class="muted small">Bundle ID: <code>${escapeHtml(opts.bundleId)}</code>${opts.certExpiry ?
+    '<br>Chứng chỉ/provisioning hết hạn: ' + escapeHtml(opts.certExpiry) : ''}${opts.provisionType ?
+    ' · ' + escapeHtml(opts.provisionType) : ''}</p>
+${opts.noticeHtml || ''}
+${warnings ? '<div class="warn"><strong>Lưu ý:</strong><ul>' + warnings + '</ul></div>' : ''}
+<p id="not-ios" class="warn" hidden>Bạn không mở trang này bằng Safari trên
+iPhone/iPad. Hãy quét mã QR bằng iPhone, hoặc sao chép link rồi mở bằng Safari
+trên iPhone.</p>
+<a class="btn primary big" id="install-btn" href="${escapeHtml(itms)}">Cài đặt</a>
+<p class="muted small">Sau khi bấm Cài đặt, quay về màn hình chính để xem tiến
+trình. Nếu iPhone báo chưa tin cậy nhà phát triển: Cài đặt → Cài đặt chung →
+VPN &amp; Quản lý thiết bị → chọn chứng chỉ → Tin cậy.</p>
+${qr}
+<div class="row"><input readonly value="${escapeHtml(opts.pageUrl)}" id="page-url">
+<button class="btn" id="copy-btn">Sao chép link</button></div>
+${opts.extraHtml || ''}
+<p class="muted small"><a href="/">← Về trang chủ Lẩu IPA</a></p>
+</section></main>
+<script>
+var ua = navigator.userAgent;
+var isIos = /iPhone|iPad|iPod/.test(ua) ||
+  (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+if (!isIos) document.getElementById('not-ios').hidden = false;
+document.getElementById('copy-btn').addEventListener('click', function () {
+  var v = document.getElementById('page-url').value;
+  if (navigator.clipboard) navigator.clipboard.writeText(v);
+  this.textContent = 'Đã sao chép';
+});
+</script>`);
+}
+
+/** Trang MediaFire khi không phân tích tự động được: nhập tay thông tin app. */
+function mediaFireFallbackHtml(opts) {
+  const fb = opts.fallback || {};
+  return pageShell('Cài đặt từ MediaFire — Lẩu IPA', `
+<main><section class="card install-card">
+<div class="app-icon placeholder">IPA</div>
+<h1>Cài đặt từ MediaFire</h1>
+<div class="warn"><strong>Chưa phân tích tự động được file IPA này.</strong>
+${escapeHtml(opts.analysisError || '')}
+Hãy điền tên app, Bundle ID và phiên bản (xem ở mục phân tích IPA tại trang chủ)
+để tạo nút cài đặt. File vẫn được tải qua web này từ MediaFire khi iPhone cài.</div>
+<form method="GET" action="/mf/${escapeHtml(opts.quickkey)}" style="text-align:left">
+<label>Tên app <input type="text" name="name" required maxlength="200"
+value="${escapeHtml(fb.name || '')}" placeholder="Tên ứng dụng"></label>
+<label>Bundle ID <input type="text" name="bid" required
+value="${escapeHtml(fb.bid || '')}" placeholder="com.example.app"></label>
+<label>Phiên bản <input type="text" name="version" required
+value="${escapeHtml(fb.version || '')}" placeholder="1.0.0"></label>
+<button class="btn primary" type="submit">Tạo nút cài đặt</button>
+</form>
+<p class="muted small">File gốc: <a href="${escapeHtml(opts.mediafireUrl)}"
+rel="noopener noreferrer">mở trên MediaFire</a> ·
+<a href="/">← Về trang chủ Lẩu IPA</a></p>
+</section></main>`);
 }
 
 function passwordPageHtml(record, error) {
@@ -426,6 +531,7 @@ autocomplete="current-password" style="flex:1">
 }
 
 export {
-  coreJsSource, homeHtml, installPageHtml, passwordPageHtml, udidDoneHtml,
+  coreJsSource, homeHtml, installPageHtml, genericInstallPageHtml,
+  mediaFireFallbackHtml, passwordPageHtml, udidDoneHtml,
   adminHtml, pageShell,
 };

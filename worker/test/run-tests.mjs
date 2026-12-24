@@ -419,15 +419,23 @@ async function main() {
   const envNoR2 = {};
   const homeRes = await call(envNoR2, '/');
   const homeHtmlText = await homeRes.text();
-  check('Trang chủ 200 + tiếng Việt + báo chế độ không lưu file',
+  check('Trang chủ 200 + tiếng Việt + mục Lưu IPA trên MediaFire mặc định',
     homeRes.ok && homeHtmlText.includes('Lẩu IPA') &&
-    homeHtmlText.includes('Chế độ không lưu file') &&
-    homeHtmlText.includes('Chưa bật kho lưu file (R2)'));
+    homeHtmlText.includes('3. Lưu IPA trên MediaFire') &&
+    homeHtmlText.includes('id="mf-url"') &&
+    homeHtmlText.includes('Lưu IPA: MediaFire'));
+  check('CSS code không ngắt giữa từ kiểu break-all (lỗi IPA_BUCKET)',
+    homeHtmlText.includes('overflow-wrap:anywhere') &&
+    !homeHtmlText.includes('word-break:break-all'));
   check('Trang chủ ghi rõ Workers không ký/zsign + IPA chưa ký không cài Safari',
     homeHtmlText.includes('không chạy được zsign') &&
     homeHtmlText.includes('không cài trực tiếp từ Safari'));
   const health = await (await call(envNoR2, '/healthz')).json();
-  check('/healthz báo r2Enabled=false', health.ok && health.r2Enabled === false);
+  check('/healthz báo r2Enabled=false + version 1.1.0',
+    health.ok && health.r2Enabled === false && health.version === '1.1.0');
+  const cfgNoR2 = await (await call(envNoR2, '/api/config')).json();
+  check('/api/config báo mediafire=true kể cả khi chưa có R2',
+    cfgNoR2.mediafire === true && cfgNoR2.r2Enabled === false);
   const upDisabled = await call(envNoR2, '/api/uploads', {
     method: 'POST', headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ fileName: 'a.ipa', size: 100 }),
@@ -499,6 +507,9 @@ async function main() {
   let appSyntaxOk = true;
   try { new vm.Script(appText); } catch { appSyntaxOk = false; }
   check('/app.js đúng cú pháp JS', appSyntaxOk);
+  check('/app.js không còn thông báo QR lồng nhau trùng lặp',
+    !appText.includes('Link quá dài để tạo mã QR (') &&
+    appText.includes('/api/short-link') && appText.includes('/api/mediafire/resolve'));
   const sandbox = {
     console, TextEncoder, TextDecoder, Blob, Response, Request, URL,
     URLSearchParams, DecompressionStream, CompressionStream, btoa, atob,
@@ -548,6 +559,241 @@ async function main() {
     distManifest.ok &&
     (await distManifest.text()).includes('com.example.kiemtra'));
 
+
+  console.log('— Link cài rút gọn /s/<token> cho mã QR —');
+  const shortRes = await call(envNoR2, '/api/short-link', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      ipa: 'https://example.com/app.ipa', name: 'App Mẫu',
+      bid: 'com.example.app', version: '1.0.0',
+    }),
+  });
+  const shortBody = await shortRes.json();
+  check('Tạo link rút gọn 201 + URL vừa sức chứa QR (<=213 byte)',
+    shortRes.status === 201 && !!shortBody.shortUrl &&
+    Buffer.byteLength(shortBody.shortUrl) <= 213,
+    JSON.stringify(shortBody));
+  const shortQr = decodeQrMatrix(encodeMatrix(shortBody.shortUrl));
+  check('QR link rút gọn giải mã đúng URL, syndrome = 0',
+    shortQr.errors.length === 0 && shortQr.payload === shortBody.shortUrl);
+  const shortPage = await call(envNoR2, new URL(shortBody.shortUrl).pathname);
+  const shortPageText = await shortPage.text();
+  check('Trang link rút gọn hiện tên app + nút cài + QR',
+    shortPage.ok && shortPageText.includes('App Mẫu') &&
+    shortPageText.includes('itms-services://') && shortPageText.includes('<svg'));
+  const shortManifest = parsePlist(new TextEncoder().encode(
+    await (await call(envNoR2,
+      new URL(shortBody.shortUrl).pathname + '/manifest.plist')).text()));
+  check('Manifest link rút gọn đúng IPA + metadata',
+    shortManifest.items[0].assets[0].url === 'https://example.com/app.ipa' &&
+    shortManifest.items[0].metadata['bundle-identifier'] === 'com.example.app');
+  const tampered = shortBody.token.slice(0, -1) +
+    (shortBody.token.endsWith('0') ? '1' : '0');
+  const tamperRes = await call(envNoR2, '/s/' + tampered);
+  check('Token bị sửa bị từ chối 400 (checksum)',
+    tamperRes.status === 400 &&
+    (await tamperRes.text()).includes('bị sửa hoặc hỏng'));
+  const shortBad = await call(envNoR2, '/api/short-link', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      ipa: 'http://example.com/app.ipa', name: 'A',
+      bid: 'com.example.a', version: '1',
+    }),
+  });
+  check('Link rút gọn từ chối IPA http', shortBad.status === 400);
+
+  console.log('— Lưu IPA trên MediaFire (mock fetch, không tài khoản thật) —');
+  const mfFixture = makeIpa({ padBytes: 5000 });
+  const mfPages = {
+    abc123XYZ9: '<html><a id="downloadButton" href="https://download1234.mediafire.com/hashvalue/abc123XYZ9/KiemTra.ipa">Download</a></html>',
+    deleted123: '<html><h1>Invalid or Deleted File</h1></html>',
+    private123: '<html><p>This file is currently set to private.</p></html>',
+    captcha123: '<html><p>Please verify you are human. captcha</p></html>',
+    passw12345: '<html><p>This file is password protected. Enter password:</p></html>',
+    norange123: '<html><a href="https://download999.mediafire.com/hashvalue/norange123/KiemTra.ipa">Download</a></html>',
+  };
+  const realFetch = globalThis.fetch;
+  globalThis.fetch = async (input, init = {}) => {
+    const u = new URL(String(input));
+    if (u.hostname === 'www.mediafire.com') {
+      const key = u.pathname.split('/').filter(Boolean)[1];
+      const html = mfPages[key];
+      if (!html) return new Response('not found', { status: 404 });
+      return new Response(html, {
+        status: key === 'deleted123' ? 404 : 200,
+        headers: { 'Content-Type': 'text/html' },
+      });
+    }
+    if (/^download\d*\.mediafire\.com$/.test(u.hostname)) {
+      const key = u.pathname.split('/').filter(Boolean)[1];
+      if (key === 'norange123') {
+        return new Response(mfFixture, {
+          status: 200,
+          headers: { 'Content-Length': String(mfFixture.length) },
+        });
+      }
+      const range = (init.headers && (init.headers.Range || init.headers.range)) || '';
+      const m = /^bytes=(\d*)-(\d*)$/.exec(range);
+      if (init.method === 'HEAD') {
+        return new Response(null, {
+          status: 200, headers: { 'Content-Length': String(mfFixture.length) },
+        });
+      }
+      if (!m) {
+        return new Response(mfFixture, {
+          status: 200,
+          headers: { 'Content-Length': String(mfFixture.length) },
+        });
+      }
+      let start, end;
+      if (m[1] === '') {
+        const suffix = parseInt(m[2], 10);
+        start = Math.max(0, mfFixture.length - suffix);
+        end = mfFixture.length - 1;
+      } else {
+        start = parseInt(m[1], 10);
+        end = m[2] === '' ? mfFixture.length - 1
+          : Math.min(parseInt(m[2], 10), mfFixture.length - 1);
+      }
+      if (start >= mfFixture.length || start > end) {
+        return new Response(null, {
+          status: 416,
+          headers: { 'Content-Range': 'bytes */' + mfFixture.length },
+        });
+      }
+      return new Response(mfFixture.subarray(start, end + 1), {
+        status: 206,
+        headers: {
+          'Content-Range': 'bytes ' + start + '-' + end + '/' + mfFixture.length,
+          'Content-Length': String(end - start + 1),
+        },
+      });
+    }
+    throw new Error('mock fetch: host lạ ' + u.hostname);
+  };
+  try {
+    const mfResolve = await call(envNoR2, '/api/mediafire/resolve', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        url: 'https://www.mediafire.com/file/abc123XYZ9/KiemTra.ipa/file',
+      }),
+    });
+    const mfBody = await mfResolve.json();
+    check('MediaFire resolve 201 + phân tích đúng app qua range read',
+      mfResolve.status === 201 && mfBody.app &&
+      mfBody.app.name === 'App Kiểm Tra' &&
+      mfBody.app.bundleId === 'com.example.kiemtra' &&
+      mfBody.app.version === '1.2.3' && mfBody.app.hasIcon === true &&
+      mfBody.installUrl === ORIGIN + '/mf/abc123XYZ9',
+      JSON.stringify(mfBody).slice(0, 300));
+    const mfPage = await call(envNoR2, '/mf/abc123XYZ9');
+    const mfPageText = await mfPage.text();
+    const mfItms = 'itms-services://?action=download-manifest&url=' +
+      encodeURIComponent(ORIGIN + '/mf/abc123XYZ9/manifest.plist');
+    check('Trang cài MediaFire: tên app + nút itms + QR + link file gốc',
+      mfPage.ok && mfPageText.includes('App Kiểm Tra') &&
+      (mfPageText.includes(mfItms.replace(/&/g, '&amp;')) ||
+        mfPageText.includes(mfItms)) &&
+      mfPageText.includes('<svg') &&
+      mfPageText.includes('https://www.mediafire.com/file/abc123XYZ9/file'));
+    check('URL trang cài MediaFire vừa sức chứa QR',
+      Buffer.byteLength(ORIGIN + '/mf/abc123XYZ9') <= 213);
+    const mfManifest = parsePlist(new TextEncoder().encode(
+      await (await call(envNoR2, '/mf/abc123XYZ9/manifest.plist')).text()));
+    check('Manifest MediaFire trỏ software-package qua proxy Worker',
+      mfManifest.items[0].assets[0].url === ORIGIN + '/mf/abc123XYZ9/file.ipa' &&
+      mfManifest.items[0].metadata['bundle-identifier'] === 'com.example.kiemtra');
+    const mfRange = await call(envNoR2, '/mf/abc123XYZ9/file.ipa',
+      { headers: { Range: 'bytes=0-99' } });
+    const mfRangeBytes = Buffer.from(await mfRange.arrayBuffer());
+    check('Proxy MediaFire Range đầu file 206 đúng byte',
+      mfRange.status === 206 && mfRangeBytes.length === 100 &&
+      mfRangeBytes.equals(mfFixture.subarray(0, 100)) &&
+      (mfRange.headers.get('content-range') || '').startsWith('bytes 0-99/'));
+    const mfSuffix = await call(envNoR2, '/mf/abc123XYZ9/file.ipa',
+      { headers: { Range: 'bytes=-50' } });
+    check('Proxy MediaFire Range đuôi file (suffix) 206',
+      mfSuffix.status === 206 &&
+      (await mfSuffix.arrayBuffer()).byteLength === 50);
+    const mfBadRange = await call(envNoR2, '/mf/abc123XYZ9/file.ipa',
+      { headers: { Range: 'bytes=999999999-' } });
+    check('Proxy MediaFire Range ngoài file trả 416', mfBadRange.status === 416);
+    const mfIcon = await call(envNoR2, '/mf/abc123XYZ9/icon.png');
+    check('Icon MediaFire phục vụ đúng PNG',
+      mfIcon.ok && (mfIcon.headers.get('content-type') || '').includes('image/png'));
+
+    for (const [key, status, needle] of [
+      ['deleted123', 404, 'đã bị xóa'],
+      ['private123', 403, 'riêng tư'],
+      ['captcha123', 502, 'captcha'],
+      ['passw12345', 403, 'mật khẩu'],
+    ]) {
+      const res = await call(envNoR2, '/api/mediafire/resolve', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          url: 'https://www.mediafire.com/file/' + key + '/app.ipa/file',
+        }),
+      });
+      const body = await res.json().catch(() => ({}));
+      // captcha là lỗi phân tích 502: resolve vẫn tạo trang cài dự phòng,
+      // các lỗi link còn lại báo thẳng đúng trạng thái.
+      if (key === 'captcha123') {
+        check('MediaFire captcha: trang dự phòng kèm lý do captcha',
+          res.status === 201 && (body.analysisError || '').includes(needle),
+          JSON.stringify(body).slice(0, 200));
+      } else {
+        check('MediaFire ' + key + ' báo lỗi ' + status + ' đúng nguyên nhân',
+          res.status === status && (body.error || '').includes(needle),
+          JSON.stringify(body).slice(0, 200));
+      }
+    }
+    for (const [label, badUrl] of [
+      ['link thư mục bị từ chối', 'https://www.mediafire.com/folder/abc123XYZ9/ThuMuc'],
+      ['host không phải MediaFire bị từ chối', 'https://example.com/file/abc123XYZ9/app.ipa'],
+      ['quickkey chứa ký tự lạ bị từ chối', 'https://www.mediafire.com/file/abc-123_XYZ/app.ipa'],
+      ['link http bị từ chối', 'http://www.mediafire.com/file/abc123XYZ9/app.ipa'],
+      ['link chứa tài khoản bị từ chối', 'https://user:pass@www.mediafire.com/file/abc123XYZ9/app.ipa'],
+    ]) {
+      const res = await call(envNoR2, '/api/mediafire/resolve', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ url: badUrl }),
+      });
+      check('MediaFire: ' + label, res.status === 400, 'status=' + res.status);
+    }
+    const mfDeletedPage = await call(envNoR2, '/mf/deleted123');
+    check('Trang MediaFire file đã xóa trả 404, không hiện form nhập tay',
+      mfDeletedPage.status === 404 &&
+      !(await mfDeletedPage.text()).includes('name="bid"'));
+    const mfBadKey = await call(envNoR2, '/mf/abc-123_XYZ');
+    check('Route /mf/ từ chối quickkey lạ (chống open proxy)',
+      mfBadKey.status === 400);
+
+    const fbPage = await call(envNoR2, '/mf/norange123');
+    const fbText = await fbPage.text();
+    check('MediaFire không Range: trang dự phòng nhập tay, không trang chết',
+      fbPage.ok && fbText.includes('Chưa phân tích tự động được') &&
+      fbText.includes('name="bid"'));
+    const fbParams = new URLSearchParams({
+      bid: 'com.example.kiemtra', name: 'App Kiểm Tra', version: '1.2.3',
+    });
+    const fbInstall = await call(envNoR2, '/mf/norange123?' + fbParams);
+    const fbInstallText = await fbInstall.text();
+    check('MediaFire dự phòng có tham số: nút cài + ghi rõ nhập tay',
+      fbInstall.ok && fbInstallText.includes('itms-services://') &&
+      fbInstallText.includes('nhập tay'));
+    const fbManifest = parsePlist(new TextEncoder().encode(
+      await (await call(envNoR2,
+        '/mf/norange123/manifest.plist?' + fbParams)).text()));
+    check('Manifest MediaFire dự phòng đúng proxy + metadata nhập tay',
+      fbManifest.items[0].assets[0].url === ORIGIN + '/mf/norange123/file.ipa' &&
+      fbManifest.items[0].metadata.title === 'App Kiểm Tra');
+    const fbNoParams = await call(envNoR2, '/mf/norange123/manifest.plist');
+    check('Manifest MediaFire thiếu thông tin app trả 400 rõ ràng',
+      fbNoParams.status === 400);
+  } finally {
+    globalThis.fetch = realFetch;
+  }
+
   console.log('— Chế độ R2: tải multipart + phân tích + trang cài —');
   const bucket = new MockR2();
   const env = {
@@ -559,8 +805,9 @@ async function main() {
     RATE_LIMIT_UPLOADS_PER_HOUR: '100',
   };
   const homeR2 = await (await call(env, '/')).text();
-  check('Trang chủ khi có R2 hiện mục tải lên + badge đã bật',
-    homeR2.includes('Kho R2: đã bật') && homeR2.includes('up-drop'));
+  check('Trang chủ khi có R2: MediaFire chính + R2 phụ hiện mục tải lên',
+    homeR2.includes('Lưu IPA: MediaFire + R2') &&
+    homeR2.includes('id="mf-url"') && homeR2.includes('up-drop'));
   const ipa = makeIpa({ padBytes: 200000 });
   const up1 = await uploadIpa(env, ipa);
   check('Tạo phiên tải + chia nhiều phần',

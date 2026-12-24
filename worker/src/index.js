@@ -1,20 +1,27 @@
 /* Lẩu IPA — bản Cloudflare Workers.
-   Hai chế độ trong cùng một Worker:
-   - Không có binding R2: chế độ không lưu file (phân tích IPA trong trình
-     duyệt, manifest stateless cho IPA đã host HTTPS, QR, UDID profile).
-   - Có binding IPA_BUCKET (R2): thêm tải IPA lên kho, trang cài riêng,
-     UDID callback, quản trị.
+   Lưu IPA mặc định trên MediaFire (người dùng tự tải lên tài khoản của họ,
+   dán link file công khai; Worker tạo trang cài /mf/<mã>, proxy file và QR,
+   không cần R2 và không giữ thông tin đăng nhập MediaFire). Ngoài ra:
+   phân tích IPA trong trình duyệt, manifest stateless + link rút gọn /s/
+   cho IPA đã host HTTPS, UDID profile; có binding IPA_BUCKET (R2) thì thêm
+   tải IPA lên kho, trang cài riêng, UDID callback, quản trị.
    Workers không chạy được zsign/binary nên không ký lại tại đây; ký lại dùng
    bản server VPS/Docker trong thư mục server/ của repo. */
 import {
   escapeHtml, formatBytes, bytesToHex, hexToBytes, randomId,
   timingSafeEqualStr, buildManifestPlist, buildItmsLink, buildMobileconfig,
+  encodeInstallToken, decodeInstallToken,
 } from './lib/util.js';
+import {
+  parseMediaFireUrl, resolveMediaFireDirect, fetchMediaFireDirect,
+  analyzeMediaFireIpa, MEDIAFIRE_QUICKKEY_RE, MEDIAFIRE_UA,
+} from './lib/mediafire.js';
 import { parseEmbeddedPlist } from './lib/plist.js';
 import { analyzeIpa } from './lib/ipa.js';
 import { qrSvg } from './lib/qr.js';
 import {
-  coreJsSource, homeHtml, installPageHtml, passwordPageHtml, udidDoneHtml,
+  coreJsSource, homeHtml, installPageHtml, genericInstallPageHtml,
+  mediaFireFallbackHtml, passwordPageHtml, udidDoneHtml,
   adminHtml, pageShell,
 } from './ui.js';
 import { appJsSource } from './client.js';
@@ -195,9 +202,9 @@ function expiryFromChoice(choice) {
   return undefined; // lựa chọn không hợp lệ
 }
 const R2_DISABLED_MSG =
-  'Kho lưu file (R2) chưa được bật trên bản web này. Chủ web cần bật R2, ' +
-  'tạo bucket lau-ipa và gắn binding IPA_BUCKET (xem README). ' +
-  'Phân tích IPA và tạo link cho IPA đã host HTTPS vẫn dùng được.';
+  'Kho R2 (tùy chọn phụ) chưa được bật trên bản web này. Hãy lưu IPA trên ' +
+  'MediaFire ở mục 3 của trang chủ — cách đó không cần R2. Chủ web muốn bật ' +
+  'thêm R2 thì tạo bucket và gắn binding trong cấu hình Worker (xem README).';
 
 /* ---------- Manifest stateless + QR + UDID profile (không cần R2) ---------- */
 function validateHttpsUrl(value, label) {
@@ -212,32 +219,287 @@ function validateHttpsUrl(value, label) {
   if (url.username || url.password) return label + ' không được chứa tài khoản/mật khẩu';
   return null;
 }
-function statelessManifest(url) {
-  const ipa = url.searchParams.get('ipa') || '';
-  const bid = url.searchParams.get('bid') || '';
-  const name = url.searchParams.get('name') || '';
-  const version = url.searchParams.get('version') || '';
-  const icon = url.searchParams.get('icon') || '';
-  let err = validateHttpsUrl(ipa, 'Link IPA');
-  if (!err && icon) err = validateHttpsUrl(icon, 'Link icon');
-  if (!err && (!/^[A-Za-z0-9][A-Za-z0-9.-]{0,254}$/.test(bid) || bid.includes('..'))) {
-    err = 'Bundle ID (bid) không hợp lệ';
+function validateAppFields(bid, name, version) {
+  if (!/^[A-Za-z0-9][A-Za-z0-9.-]{0,254}$/.test(bid || '') ||
+      String(bid).includes('..')) {
+    return 'Bundle ID (bid) không hợp lệ';
   }
-  if (!err && (!name || name.length > 200 || /[\u0000-\u001f\u007f]/.test(name))) {
-    err = 'Tên app (name) không hợp lệ (1–200 ký tự)';
+  if (!name || name.length > 200 || /[\u0000-\u001f\u007f]/.test(name)) {
+    return 'Tên app (name) không hợp lệ (1–200 ký tự)';
   }
-  if (!err && !/^[A-Za-z0-9][A-Za-z0-9._+-]{0,63}$/.test(version)) {
-    err = 'Phiên bản (version) không hợp lệ';
+  if (!/^[A-Za-z0-9][A-Za-z0-9._+-]{0,63}$/.test(version || '')) {
+    return 'Phiên bản (version) không hợp lệ';
   }
-  if (err) return errorJson(400, err);
-  const body = buildManifestPlist({
-    ipaUrl: ipa, iconUrl: icon || null, bundleId: bid, version, name,
-  });
-  return respond(body, 200, {
+  return null;
+}
+function validateInstallParams(params) {
+  let err = validateHttpsUrl(params.ipa, 'Link IPA');
+  if (!err && params.icon) err = validateHttpsUrl(params.icon, 'Link icon');
+  if (!err) err = validateAppFields(params.bid, params.name, params.version);
+  return err;
+}
+function manifestResponse(params) {
+  return respond(buildManifestPlist({
+    ipaUrl: params.ipa, iconUrl: params.icon || null,
+    bundleId: params.bid, version: params.version, name: params.name,
+  }), 200, {
     'Content-Type': 'text/x-plist; charset=utf-8',
     'Cache-Control': 'no-store',
   });
 }
+function statelessManifest(url) {
+  const params = {
+    ipa: url.searchParams.get('ipa') || '',
+    bid: url.searchParams.get('bid') || '',
+    name: url.searchParams.get('name') || '',
+    version: url.searchParams.get('version') || '',
+    icon: url.searchParams.get('icon') || '',
+  };
+  const err = validateInstallParams(params);
+  if (err) return errorJson(400, err);
+  return manifestResponse(params);
+}
+
+/* Link cài rút gọn /s/<token> cho mã QR: token chứa tham số manifest đã nén
+   + checksum (xem lib/util.js). QR mã hóa URL ngắn này thay vì link
+   itms-services dài vượt sức chứa QR. */
+async function handleShortLinkCreate(request, env) {
+  const body = await readJsonBody(request, 16384);
+  const params = {
+    ipa: typeof body.ipa === 'string' ? body.ipa.trim() : '',
+    bid: typeof body.bid === 'string' ? body.bid.trim() : '',
+    name: typeof body.name === 'string' ? body.name.trim() : '',
+    version: typeof body.version === 'string' ? body.version.trim() : '',
+    icon: typeof body.icon === 'string' ? body.icon.trim() : '',
+  };
+  const err = validateInstallParams(params);
+  if (err) return errorJson(400, err);
+  const token = await encodeInstallToken(params);
+  const origin = originOf(request, env);
+  const shortUrl = origin + '/s/' + token;
+  return jsonResponse({
+    token, shortUrl,
+    manifestUrl: shortUrl + '/manifest.plist',
+    itmsLink: buildItmsLink(shortUrl + '/manifest.plist'),
+  }, 201);
+}
+async function handleShortLinkRoutes(request, env, parts) {
+  const origin = originOf(request, env);
+  let params;
+  try {
+    params = await decodeInstallToken(parts[1] || '');
+  } catch (err) {
+    return htmlResponse(pageShell('Link cài không hợp lệ — Lẩu IPA',
+      '<main><section class="card"><h1>Link cài không hợp lệ</h1><p>' +
+      escapeHtml(err.message) +
+      '</p><p><a href="/">Về trang chủ</a></p></section></main>'), 400);
+  }
+  const err = validateInstallParams(params);
+  if (err) return errorJson(400, err);
+  if (request.method === 'GET' && parts.length === 2) {
+    const shortUrl = origin + '/s/' + parts[1];
+    return htmlResponse(genericInstallPageHtml({
+      name: params.name, bundleId: params.bid, version: params.version,
+      iconUrl: params.icon || null,
+      manifestUrl: shortUrl + '/manifest.plist',
+      pageUrl: shortUrl,
+    }));
+  }
+  if ((request.method === 'GET' || request.method === 'HEAD') &&
+      parts[2] === 'manifest.plist') {
+    const res = manifestResponse(params);
+    return request.method === 'HEAD'
+      ? respond(null, 200, Object.fromEntries(res.headers)) : res;
+  }
+  return errorJson(404, 'Không tìm thấy trang');
+}
+
+/* ---------- Lưu IPA trên MediaFire (mặc định, không cần R2) ---------- */
+function mediaFirePublicApp(analysis) {
+  if (!analysis) return null;
+  const { icon, ...rest } = analysis;
+  return { ...rest, hasIcon: !!icon, sizeHuman: formatBytes(analysis.size) };
+}
+async function handleMediaFireResolve(request, env) {
+  const cfg = config(env);
+  if (rateLimited(clientIp(request), cfg.rateLimitPerHour * 3)) {
+    return errorJson(429, 'Bạn kiểm tra link MediaFire quá nhiều lần, hãy thử lại sau');
+  }
+  const body = await readJsonBody(request, 16384);
+  let parsed;
+  try {
+    parsed = parseMediaFireUrl(typeof body.url === 'string' ? body.url : '');
+  } catch (err) {
+    return errorJson(err.status || 400, err.message);
+  }
+  const origin = originOf(request, env);
+  let analysis = null;
+  let analysisError = null;
+  try {
+    analysis = await analyzeMediaFireIpa(parsed.quickkey);
+  } catch (err) {
+    analysisError = err.message;
+    // Phân biệt lỗi link/file (xóa, riêng tư, captcha) với lỗi phân tích:
+    // lỗi link thì báo thẳng để người dùng sửa, không tạo trang cài hỏng.
+    if (err.status === 400 || err.status === 403 || err.status === 404) {
+      return errorJson(err.status, err.message);
+    }
+  }
+  return jsonResponse({
+    quickkey: parsed.quickkey,
+    mediafireUrl: parsed.fileUrl,
+    installUrl: origin + '/mf/' + parsed.quickkey,
+    app: mediaFirePublicApp(analysis),
+    analysisError,
+  }, 201);
+}
+async function handleMediaFireRoutes(request, env, parts, url) {
+  const origin = originOf(request, env);
+  const quickkey = parts[1] || '';
+  if (!MEDIAFIRE_QUICKKEY_RE.test(quickkey)) {
+    return errorJson(400, 'Mã file (quickkey) MediaFire không hợp lệ');
+  }
+  const pageUrl = origin + '/mf/' + quickkey;
+  const mediafireUrl = 'https://www.mediafire.com/file/' + quickkey + '/file';
+
+  if ((request.method === 'GET' || request.method === 'HEAD') &&
+      parts[2] === 'file.ipa') {
+    let resolved;
+    try {
+      resolved = await resolveMediaFireDirect(quickkey);
+    } catch (err) {
+      return errorJson(err.status || 502, err.message);
+    }
+    const headers = { 'User-Agent': MEDIAFIRE_UA };
+    const range = request.headers.get('range');
+    if (range && request.method === 'GET') headers.Range = range;
+    let upstream;
+    try {
+      upstream = await fetchMediaFireDirect(resolved.directUrl, {
+        method: request.method, headers,
+      });
+    } catch (err) {
+      return errorJson(err.status || 502, err.message);
+    }
+    if (upstream.status !== 200 && upstream.status !== 206) {
+      if (upstream.body) await upstream.body.cancel().catch(() => {});
+      if (upstream.status === 416) {
+        return respond(null, 416, {
+          'Content-Range': upstream.headers.get('content-range') || 'bytes */*',
+        });
+      }
+      return errorJson(502,
+        'MediaFire từ chối tải file (HTTP ' + upstream.status + '). ' +
+        'File có thể đã bị xóa, để riêng tư hoặc link tải đã hết hạn — ' +
+        'hãy thử lại sau ít phút.');
+    }
+    const fileName = (resolved.fileName || (quickkey + '.ipa'))
+      .replace(/[^A-Za-z0-9._-]+/g, '_');
+    const outHeaders = {
+      'Content-Type': 'application/octet-stream',
+      'Content-Disposition': 'attachment; filename="' +
+        (fileName.toLowerCase().endsWith('.ipa') ? fileName : fileName + '.ipa') + '"',
+      'Accept-Ranges': 'bytes',
+      'Cache-Control': 'private, no-store',
+    };
+    for (const h of ['content-length', 'content-range']) {
+      const v = upstream.headers.get(h);
+      if (v) outHeaders[h] = v;
+    }
+    return respond(request.method === 'HEAD' ? null : upstream.body,
+      upstream.status, outHeaders);
+  }
+
+  // Phân tích (có cache trong isolate); lỗi phân tích -> phương án nhập tay.
+  let analysis = null;
+  let analysisError = null;
+  try {
+    analysis = await analyzeMediaFireIpa(quickkey);
+  } catch (err) {
+    analysisError = err;
+  }
+  const fallback = {
+    bid: url.searchParams.get('bid') || '',
+    name: url.searchParams.get('name') || '',
+    version: url.searchParams.get('version') || '',
+  };
+  const fallbackValid = !validateAppFields(
+    fallback.bid, fallback.name, fallback.version);
+  const app = analysis
+    ? {
+        name: analysis.name, bundleId: analysis.bundleId,
+        version: analysis.version, build: analysis.build,
+        size: analysis.size, minIos: analysis.minIos,
+        architectures: analysis.architectures,
+        warnings: analysis.warnings,
+        certExpiry: analysis.provision && analysis.provision.expiresAt
+          ? analysis.provision.expiresAt.slice(0, 10) : null,
+        provisionType: analysis.provision ? analysis.provision.type : null,
+        iconUrl: analysis.icon ? pageUrl + '/icon.png' : null,
+      }
+    : (fallbackValid
+        ? { ...fallback, bundleId: fallback.bid, warnings: [], iconUrl: null }
+        : null);
+
+  if (request.method === 'GET' && parts.length === 2) {
+    if (!app && analysisError &&
+        (analysisError.status === 403 || analysisError.status === 404)) {
+      return htmlResponse(pageShell('Không tải được file MediaFire — Lẩu IPA',
+        '<main><section class="card"><h1>Không tải được file MediaFire</h1><p>' +
+        escapeHtml(analysisError.message) +
+        '</p><p>File gốc: <a href="' + escapeHtml(mediafireUrl) +
+        '" rel="noopener noreferrer">mở trên MediaFire</a> · ' +
+        '<a href="/">Về trang chủ</a></p></section></main>'),
+        analysisError.status);
+    }
+    if (!app) {
+      return htmlResponse(mediaFireFallbackHtml({
+        quickkey, mediafireUrl, fallback,
+        analysisError: analysisError ? analysisError.message : '',
+      }));
+    }
+    const notice = analysis ? '' :
+      '<div class="warn"><strong>Thông tin app do người tạo link nhập tay</strong> ' +
+      'vì web chưa phân tích tự động được file trên MediaFire' +
+      (analysisError ? ' (' + escapeHtml(analysisError.message) + ')' : '') +
+      '. Hãy chắc chắn Bundle ID/phiên bản đúng với file IPA.</div>';
+    const qs = analysis ? '' : '?' + new URLSearchParams(fallback).toString();
+    return htmlResponse(genericInstallPageHtml({
+      ...app,
+      manifestUrl: pageUrl + '/manifest.plist' + qs,
+      pageUrl: pageUrl + qs,
+      noticeHtml: notice,
+      extraHtml: '<p class="muted small">File IPA lưu trên MediaFire: ' +
+        '<a href="' + escapeHtml(mediafireUrl) + '" rel="noopener noreferrer">' +
+        'mở file gốc trên MediaFire</a></p>',
+    }));
+  }
+  if ((request.method === 'GET' || request.method === 'HEAD') &&
+      parts[2] === 'manifest.plist') {
+    if (!app) {
+      return errorJson(400,
+        'Chưa có thông tin app để tạo manifest: web không phân tích tự động ' +
+        'được file MediaFire này và link thiếu bid/name/version hợp lệ. ' +
+        'Hãy mở trang cài đặt để điền thông tin.');
+    }
+    const res = manifestResponse({
+      ipa: pageUrl + '/file.ipa',
+      icon: app.iconUrl || '',
+      bid: app.bundleId, version: app.version, name: app.name,
+    });
+    return request.method === 'HEAD'
+      ? respond(null, 200, Object.fromEntries(res.headers)) : res;
+  }
+  if (request.method === 'GET' && parts[2] === 'icon.png') {
+    if (!analysis || !analysis.icon) return errorJson(404, 'App không có icon');
+    return respond(analysis.icon, 200, {
+      'Content-Type': 'image/png',
+      'Cache-Control': 'public, max-age=3600',
+    });
+  }
+  return errorJson(404, 'Không tìm thấy trang');
+}
+
 function qrEndpoint(url) {
   const text = url.searchParams.get('text') || '';
   if (new TextEncoder().encode(text).length > 213) {
@@ -732,10 +994,11 @@ async function handleFetch(request, env) {
       });
     }
     if (request.method === 'GET' && url.pathname === '/healthz') {
-      return jsonResponse({ ok: true, r2Enabled, version: '1.0.0' });
+      return jsonResponse({ ok: true, r2Enabled, version: '1.1.0' });
     }
     if (request.method === 'GET' && url.pathname === '/api/config') {
       return jsonResponse({
+        mediafire: true,
         r2Enabled,
         maxIpaBytes: cfg.maxIpaBytes,
         maxIpaHuman: formatBytes(cfg.maxIpaBytes),
@@ -757,6 +1020,18 @@ async function handleFetch(request, env) {
     if (request.method === 'GET' && url.pathname === '/admin') {
       return htmlResponse(adminHtml());
     }
+    if (request.method === 'POST' && url.pathname === '/api/short-link') {
+      return await handleShortLinkCreate(request, env);
+    }
+    if (parts[0] === 's' && parts[1]) {
+      return await handleShortLinkRoutes(request, env, parts);
+    }
+    if (request.method === 'POST' && url.pathname === '/api/mediafire/resolve') {
+      return await handleMediaFireResolve(request, env);
+    }
+    if (parts[0] === 'mf' && parts[1]) {
+      return await handleMediaFireRoutes(request, env, parts, url);
+    }
 
     const needsR2 =
       (parts[0] === 'api' && parts[1] === 'uploads') ||
@@ -767,7 +1042,7 @@ async function handleFetch(request, env) {
     if (needsR2 && !r2Enabled) {
       if (parts[0] === 'i') {
         return htmlResponse(pageShell('Chưa bật kho lưu file — Lẩu IPA',
-          '<main><section class="card"><h1>Chưa bật kho lưu file (R2)</h1><p>' +
+          '<main><section class="card"><h1>Kho R2 chưa bật</h1><p>' +
           escapeHtml(R2_DISABLED_MSG) +
           '</p><p><a href="/">Về trang chủ</a></p></section></main>'), 503);
       }

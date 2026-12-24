@@ -1,7 +1,9 @@
 # Lẩu IPA — Cloudflare Workers
-# Deploy lần đầu khi CHƯA có bucket R2: comment/xóa khối [[r2_buckets]] bên
-# dưới rồi deploy (web chạy chế độ không lưu file). Khi đã bật R2 và tạo
-# bucket "lau-ipa", bỏ comment để bật tải IPA lên kho. Xem README ở gốc repo.
+# Lưu IPA mặc định trên MediaFire (người dùng tự tải lên tài khoản của họ,
+# dán link file công khai vào web) — không cần R2, không cần secret nào.
+# R2 chỉ là tùy chọn phụ: khi đã bật R2 và tạo bucket "lau-ipa", bỏ comment
+# khối [[r2_buckets]] ở cuối file để bật thêm tải IPA lên kho R2.
+# Xem README ở gốc repo.
 name = "lau-ipa"
 main = "src/index.js"
 compatibility_date = "2025-01-01"
@@ -17,11 +19,11 @@ UPLOAD_PART_BYTES = "8388608"
 RATE_LIMIT_UPLOADS_PER_HOUR = "20"
 # PUBLIC_BASE_URL = "https://ipa.ten-mien-cua-ban"  # chỉ đặt khi dùng tên miền riêng HTTPS
 
-[[r2_buckets]]
-binding = "IPA_BUCKET"
-bucket_name = "lau-ipa"
+# [[r2_buckets]]
+# binding = "IPA_BUCKET"
+# bucket_name = "lau-ipa"
 
 # Secrets (đặt bằng `wrangler secret put`, KHÔNG ghi vào file này):
 #   ADMIN_TOKEN     — token trang quản trị /admin (chưa đặt = quản trị tắt)
-#   SESSION_SECRET  — khóa ký token link có mật khẩu (không đặt thì Worker tự
-#                     sinh và lưu trong bucket tại meta/session-secret.txt)
+#   SESSION_SECRET  — khóa ký token link R2 có mật khẩu (không đặt thì Worker
+#                     tự sinh và lưu trong bucket tại meta/session-secret.txt)
